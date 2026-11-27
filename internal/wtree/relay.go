@@ -103,3 +103,8 @@ func LaunchRelay(ctx context.Context, helperPath string, config []string, runner
 	}
 	return nil
 }
+
+// RelayManager owns authorization and launch for the macOS HTTPS relay.
+type RelayManager struct {
+	Ensure func(context.Context) error
+}

@@ -43,6 +43,7 @@ type Dependencies struct {
 	Engine   func(context.Context) (LifecycleEngine, error)
 	Stderr   io.Writer
 	Sudo     SudoRunner
+	Relay    *RelayManager
 }
 
 func validateCertificate(p Paths) error {

@@ -520,3 +520,32 @@ func TestUpReconcilesBeforeAddingRoute(t *testing.T) {
 		t.Fatal("up did not reconcile stale Caddyfile before adding route")
 	}
 }
+
+func TestProxyEnsureUsesRelayManager(t *testing.T) {
+	called := false
+	d := Dependencies{Relay: &RelayManager{Ensure: func(context.Context) error {
+		called = true
+		return nil
+	}}}
+	stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
+
+	code := Run(context.Background(), []string{"proxy", "ensure"}, stdout, stderr, d)
+	if code != 0 {
+		t.Fatalf("exit = %d, stderr = %q", code, stderr.String())
+	}
+	if !called {
+		t.Fatal("proxy ensure did not call relay manager")
+	}
+}
+
+func TestProxyEnsureSurfacesRelayLaunchError(t *testing.T) {
+	d := Dependencies{Relay: &RelayManager{Ensure: func(context.Context) error {
+		return &RelayLaunchError{Err: errors.New("sudo: a password is required")}
+	}}}
+	stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
+
+	code := Run(context.Background(), []string{"proxy", "ensure"}, stdout, stderr, d)
+	if code != 1 || !strings.Contains(stderr.String(), "sudo: a password is required") {
+		t.Fatalf("exit=%d stderr=%q, want relay launch error", code, stderr.String())
+	}
+}
