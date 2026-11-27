@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"syscall"
 )
 
 // SudoAuthorizationRunner executes the attached sudo authorization command.
@@ -43,6 +44,62 @@ func AuthorizeSudo(ctx context.Context, hasTTY bool, askpass string, stdin io.Re
 	args := []string{"sudo", "-A", "-v"}
 	if err := runner.Run(ctx, args, stdin, stdout, stderr, env); err != nil {
 		return fmt.Errorf("authorize sudo: %w", err)
+	}
+	return nil
+}
+
+// RelayLaunchError identifies failures from starting the privileged relay helper.
+// It is intentionally distinct from readiness timeouts so callers report the
+// actual sudo or helper launch failure first.
+type RelayLaunchError struct {
+	Err error
+}
+
+func (e *RelayLaunchError) Error() string { return fmt.Sprintf("launch relay: %v", e.Err) }
+func (e *RelayLaunchError) Unwrap() error { return e.Err }
+
+// RelayLaunchRunner starts the detached privileged relay helper.
+type RelayLaunchRunner interface {
+	Launch(context.Context, []string, []string) error
+}
+
+type execRelayLaunchRunner struct{}
+
+func (execRelayLaunchRunner) Launch(ctx context.Context, args []string, env []string) error {
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Env = env
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	return cmd.Start()
+}
+
+// EnsureRelay authorizes first, then launches the helper. No launch is attempted
+// until sudo authorization has succeeded.
+func EnsureRelay(authorize func() error, launch func() error) error {
+	if authorize == nil || launch == nil {
+		return errors.New("relay authorization and launch functions are required")
+	}
+	if err := authorize(); err != nil {
+		return fmt.Errorf("authorize relay: %w", err)
+	}
+	if err := launch(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// LaunchRelay starts the helper with non-interactive sudo only after authorization.
+// Helper configuration is passed as arguments and launch details are preserved.
+func LaunchRelay(ctx context.Context, helperPath string, config []string, runner RelayLaunchRunner) error {
+	if runner == nil {
+		return &RelayLaunchError{Err: errors.New("relay launch runner is not configured")}
+	}
+	args := []string{"sudo", "-n", helperPath}
+	args = append(args, config...)
+	if err := runner.Launch(ctx, args, os.Environ()); err != nil {
+		return &RelayLaunchError{Err: err}
 	}
 	return nil
 }

@@ -77,3 +77,64 @@ func TestSudoAuthorizationRequiresAskpassWithoutTTY(t *testing.T) {
 		t.Fatalf("sudo ran without askpass: %v", runner.args)
 	}
 }
+
+type recordingRelayLauncher struct {
+	args []string
+	env  []string
+	err  error
+}
+
+func (r *recordingRelayLauncher) Launch(_ context.Context, args []string, env []string) error {
+	r.args = append([]string(nil), args...)
+	r.env = append([]string(nil), env...)
+	return r.err
+}
+
+func TestRelayAuthorizationPrecedesLaunch(t *testing.T) {
+	var calls []string
+	authorize := func() error {
+		calls = append(calls, "authorize")
+		return nil
+	}
+	launch := func() error {
+		calls = append(calls, "launch")
+		return nil
+	}
+
+	if err := EnsureRelay(authorize, launch); err != nil {
+		t.Fatalf("EnsureRelay: %v", err)
+	}
+	if got := strings.Join(calls, " "); got != "authorize launch" {
+		t.Fatalf("call order = %q, want authorize launch", got)
+	}
+}
+
+func TestRelayLaunchFailureIsNotReadinessTimeout(t *testing.T) {
+	launcher := &recordingRelayLauncher{err: errors.New("sudo: a password is required")}
+
+	err := LaunchRelay(context.Background(), "/usr/local/bin/wtree-relay", nil, launcher)
+	var launchErr *RelayLaunchError
+	if !errors.As(err, &launchErr) {
+		t.Fatalf("error = %T %v, want *RelayLaunchError", err, err)
+	}
+	if !strings.Contains(err.Error(), "sudo: a password is required") {
+		t.Fatalf("error = %v, want launch detail", err)
+	}
+	if got := strings.Join(launcher.args, " "); got != "sudo -n /usr/local/bin/wtree-relay" {
+		t.Fatalf("launch args = %q", got)
+	}
+}
+
+func TestRelayAuthorizationFailureSkipsLaunch(t *testing.T) {
+	launched := false
+	err := EnsureRelay(func() error { return errors.New("password rejected") }, func() error {
+		launched = true
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "password rejected") {
+		t.Fatalf("error = %v, want authorization failure", err)
+	}
+	if launched {
+		t.Fatal("relay launched after authorization failure")
+	}
+}
