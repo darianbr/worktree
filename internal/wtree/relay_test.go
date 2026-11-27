@@ -138,3 +138,57 @@ func TestRelayAuthorizationFailureSkipsLaunch(t *testing.T) {
 		t.Fatal("relay launched after authorization failure")
 	}
 }
+
+type fakeRelaySocket struct{ closed bool }
+
+func (s *fakeRelaySocket) Close() error { s.closed = true; return nil }
+
+func TestRelayHelperBindsBeforePrivilegeDrop(t *testing.T) {
+	var calls []string
+	socket := &fakeRelaySocket{}
+	hooks := RelayHelperHooks{
+		Bind: func(address string) (RelaySocket, error) {
+			calls = append(calls, "bind:"+address)
+			return socket, nil
+		},
+		Drop: func(uid, gid int) error {
+			calls = append(calls, "drop")
+			return nil
+		},
+		Serve: func(got RelaySocket) error {
+			if got != socket {
+				t.Fatal("serve received different socket")
+			}
+			calls = append(calls, "serve")
+			return nil
+		},
+	}
+
+	if err := RunRelayHelper(1234, 5678, hooks); err != nil {
+		t.Fatalf("RunRelayHelper: %v", err)
+	}
+	if got := strings.Join(calls, " "); got != "bind:127.0.0.1:443 drop serve" {
+		t.Fatalf("call order = %q", got)
+	}
+}
+
+func TestRelayHelperDoesNotServeAfterDropFailure(t *testing.T) {
+	socket := &fakeRelaySocket{}
+	served := false
+	hooks := RelayHelperHooks{
+		Bind:  func(string) (RelaySocket, error) { return socket, nil },
+		Drop:  func(int, int) error { return errors.New("setgid denied") },
+		Serve: func(RelaySocket) error { served = true; return nil },
+	}
+
+	err := RunRelayHelper(1234, 5678, hooks)
+	if err == nil || !strings.Contains(err.Error(), "drop relay privileges") {
+		t.Fatalf("error = %v, want privilege-drop failure", err)
+	}
+	if served {
+		t.Fatal("relay served after privilege drop failure")
+	}
+	if !socket.closed {
+		t.Fatal("relay socket remained open after privilege drop failure")
+	}
+}
