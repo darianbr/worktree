@@ -5,6 +5,14 @@
 host. The intended DNS record for `*.wtree.dev` resolves to `127.0.0.1`.
 Windows is not supported in v1.
 
+## Runtime requirements
+
+Production and end-user installations require no Go toolchain. Install a
+platform release binary, or use the Make module, which lazily provisions the
+matching versioned binary into `.makefiles/tools/`. Go 1.26+ is required only
+when building this repository from source or running its source-development
+commands.
+
 ## Platform and validation status
 
 The CLI and release builds target Linux and macOS on amd64 and arm64. On Linux,
@@ -26,7 +34,7 @@ failures are reported directly rather than as readiness timeouts.
 Before claiming macOS support, verify from an unprivileged shell:
 
 ```sh
-go run ./cmd/wtree proxy ensure
+wtree proxy ensure
 sudo -n true
 podman ps
 curl --resolve apple.wtree.dev:443:127.0.0.1 https://apple.wtree.dev/
@@ -140,7 +148,7 @@ remain responsible for their own protections.
 With Go 1.26 or newer, build the CLI with `go build -o wtree ./cmd/wtree`.
 Run the checks with `go test ./...` and `go vet ./...`.
 
-## Manual test upstreams
+## Manual testing
 
 The repository includes a small loopback-only HTTP server for exercising
 multiple routes. Start each instance in a separate terminal, choosing a

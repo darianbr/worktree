@@ -549,3 +549,11 @@ func TestProxyEnsureSurfacesRelayLaunchError(t *testing.T) {
 		t.Fatalf("exit=%d stderr=%q, want relay launch error", code, stderr.String())
 	}
 }
+
+func TestRelayHelperRejectsMissingArguments(t *testing.T) {
+	stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
+	code := Run(context.Background(), []string{"proxy", "relay-helper"}, stdout, stderr, Dependencies{})
+	if code != 1 || !strings.Contains(stderr.String(), "relay helper requires") {
+		t.Fatalf("exit=%d stderr=%q, want relay helper argument error", code, stderr.String())
+	}
+}

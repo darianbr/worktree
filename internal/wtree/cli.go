@@ -28,6 +28,12 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps Depe
 		fmt.Fprint(stdout, usage)
 		return 0
 	}
+	if len(args) >= 2 && args[0] == "proxy" && args[1] == "relay-helper" {
+		if err := deps.RelayHelper(ctx, args[2:]); err != nil {
+			return fail(err)
+		}
+		return 0
+	}
 	if len(args) == 2 && args[0] == "proxy" && args[1] == "ensure" {
 		if deps.Relay == nil || deps.Relay.Ensure == nil {
 			return fail(errors.New("HTTPS relay is not configured"))
@@ -207,17 +213,18 @@ func DefaultDependencies() (Dependencies, error) {
 	if err != nil {
 		return Dependencies{}, err
 	}
-	relayHelper := filepath.Join(filepath.Dir(relayExecutable), "wtree-relay")
+	relayHelper := relayExecutable
 	relay := &RelayManager{Ensure: func(ctx context.Context) error {
 		stdin := io.Reader(os.Stdin)
 		stdout := io.Writer(os.Stdout)
 		stderr := io.Writer(os.Stderr)
-		stdinInfo, _ := os.Stdout.Stat()
+		stdinInfo, _ := os.Stdin.Stat()
 		hasTTY := stdinInfo != nil && stdinInfo.Mode()&os.ModeCharDevice != 0
 		return EnsureRelay(func() error {
 			return AuthorizeSudo(ctx, hasTTY, os.Getenv("SUDO_ASKPASS"), stdin, stdout, stderr, execSudoAuthorizationRunner{})
 		}, func() error {
 			config := []string{
+				"proxy", "relay-helper",
 				"--uid=" + strconv.Itoa(os.Getuid()),
 				"--gid=" + strconv.Itoa(os.Getgid()),
 				"--cert=" + p.Cert,
@@ -234,4 +241,26 @@ func DefaultDependencies() (Dependencies, error) {
 		}
 		return &e, nil
 	}}, nil
+}
+
+func (deps Dependencies) RelayHelper(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("relay-helper", flag.ContinueOnError)
+	flags.SetOutput(deps.Stderr)
+	uidText := flags.String("uid", "", "invoking user UID")
+	gidText := flags.String("gid", "", "invoking user GID")
+	cert := flags.String("cert", "", "TLS certificate")
+	key := flags.String("key", "", "TLS private key")
+	registry := flags.String("registry", "", "route registry")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("relay helper takes no positional arguments")
+	}
+	uid, uidErr := strconv.Atoi(*uidText)
+	gid, gidErr := strconv.Atoi(*gidText)
+	if uidErr != nil || gidErr != nil || *cert == "" || *key == "" || *registry == "" {
+		return errors.New("relay helper requires uid, gid, cert, key, and registry")
+	}
+	return RunRelayServer(uid, gid, *cert, *key, *registry)
 }

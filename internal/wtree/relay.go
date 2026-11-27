@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"syscall"
 )
 
 // SudoAuthorizationRunner executes the attached sudo authorization command.
@@ -69,10 +68,9 @@ func (execRelayLaunchRunner) Launch(ctx context.Context, args []string, env []st
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	cmd.Env = env
 	cmd.Stdin = nil
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	return cmd.Start()
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
 }
 
 // EnsureRelay authorizes first, then launches the helper. No launch is attempted
@@ -96,7 +94,7 @@ func LaunchRelay(ctx context.Context, helperPath string, config []string, runner
 	if runner == nil {
 		return &RelayLaunchError{Err: errors.New("relay launch runner is not configured")}
 	}
-	args := []string{"sudo", "-n", helperPath}
+	args := []string{"sudo", "-n", "-b", helperPath}
 	args = append(args, config...)
 	if err := runner.Launch(ctx, args, os.Environ()); err != nil {
 		return &RelayLaunchError{Err: err}

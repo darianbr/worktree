@@ -120,7 +120,7 @@ func TestRelayLaunchFailureIsNotReadinessTimeout(t *testing.T) {
 	if !strings.Contains(err.Error(), "sudo: a password is required") {
 		t.Fatalf("error = %v, want launch detail", err)
 	}
-	if got := strings.Join(launcher.args, " "); got != "sudo -n /usr/local/bin/wtree-relay" {
+	if got := strings.Join(launcher.args, " "); got != "sudo -n -b /usr/local/bin/wtree-relay" {
 		t.Fatalf("launch args = %q", got)
 	}
 }
@@ -190,5 +190,15 @@ func TestRelayHelperDoesNotServeAfterDropFailure(t *testing.T) {
 	}
 	if !socket.closed {
 		t.Fatal("relay socket remained open after privilege drop failure")
+	}
+}
+
+func TestRelayLaunchUsesSudoBackgroundMode(t *testing.T) {
+	launcher := &recordingRelayLauncher{}
+	if err := LaunchRelay(context.Background(), "/usr/local/bin/wtree", []string{"proxy", "relay-helper"}, launcher); err != nil {
+		t.Fatalf("LaunchRelay: %v", err)
+	}
+	if got := strings.Join(launcher.args, " "); got != "sudo -n -b /usr/local/bin/wtree proxy relay-helper" {
+		t.Fatalf("launch args = %q", got)
 	}
 }
