@@ -17,7 +17,24 @@ uses a self-signed certificate and high ports.
 
 macOS is **not validated or supported yet**: no real Mac test has been
 performed, and route activation is disabled there to avoid exposing a listener
-without a verified loopback boundary. Docker Desktop 4.34 or later and its host-networking setting are
+without a verified loopback boundary. The `wtree proxy ensure` relay path uses
+attached terminal sudo authentication or `SUDO_ASKPASS` for non-interactive
+sessions, then starts a detached privileged helper with `sudo -n`. The helper
+binds only `127.0.0.1:443` before dropping to the invoking UID/GID. Launch
+failures are reported directly rather than as readiness timeouts.
+
+Before claiming macOS support, verify from an unprivileged shell:
+
+```sh
+go run ./cmd/wtree proxy ensure
+sudo -n true
+podman ps
+curl --resolve apple.wtree.dev:443:127.0.0.1 https://apple.wtree.dev/
+```
+
+Confirm the listener is bound only to `127.0.0.1`, the relay helper and main
+wtree process are unprivileged, Podman runs unprivileged, and no root-owned
+files are created in the wtree config directory. Docker Desktop 4.34 or later and its host-networking setting are
 intended prerequisites, but Docker Desktop implements host networking through
 its VM and does not guarantee that the host-side listener has the same
 loopback-only boundary as native Linux. Do not rely on it for LAN isolation;
