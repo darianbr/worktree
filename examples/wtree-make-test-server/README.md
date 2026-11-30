@@ -5,6 +5,9 @@ the canonical `darianbr/makefiles` `wtree` module.
 
 ## Quick start
 
+Run the example route commands as your normal user. Do not prefix `make`
+commands with `sudo`; `wtree` requests elevation internally when needed.
+
 1. Start the upstream server:
 
 ```sh
@@ -27,6 +30,10 @@ make route-up
 do not exist, and passes them to the `wtree` module as `WTREE_CERT_FILE` and
 `WTREE_KEY_FILE`.
 
+On Linux with rootless Podman, the example also preflights
+`net.ipv4.ip_unprivileged_port_start` and stops early with the exact one-time
+sysctl fix command when low ports are blocked.
+
 3. Check routing status:
 
 ```sh
@@ -38,6 +45,10 @@ make route-status
 ```sh
 make route-down
 ```
+
+If the slug is already active, `route-up` prints targeted remediation steps:
+remove the existing route (`make route-down WTREE_SLUG=<slug>`) or choose a new
+slug (`make route-up WTREE_SLUG=<new-slug>`).
 
 ## Variables
 
