@@ -43,6 +43,8 @@ type Dependencies struct {
 	Engine   func(context.Context) (LifecycleEngine, error)
 	Stderr   io.Writer
 	Sudo     SudoRunner
+	Relay    *RelayManager
+	Platform string
 }
 
 func validateCertificate(p Paths) error {
@@ -98,9 +100,12 @@ func atomicConfig(path string, data []byte) error {
 	return os.Rename(f.Name(), path)
 }
 
-// activate installs the candidate while the registry lock is held. Its rollback
-// restores both the file and live container, also if the subsequent commit fails.
+// activate applies routes while the registry lock is held. On macOS, the relay
+// reads the committed registry directly and does not need container activation.
 func activate(ctx context.Context, d Dependencies, routes []Route) (func() error, error) {
+	if d.Platform == "darwin" {
+		return func() error { return nil }, nil
+	}
 	if d.Engine == nil {
 		return nil, errors.New("container engine is not configured")
 	}

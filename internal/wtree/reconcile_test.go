@@ -131,3 +131,32 @@ func TestReconcileTable(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileDarwinUsesRelayWithoutEngine(t *testing.T) {
+	d, _, r := fixture(t)
+	d.Platform = "darwin"
+	if err := r.Register(Route{Slug: "alpha", Port: 8080, Worktree: "/work/alpha"}); err != nil {
+		t.Fatal(err)
+	}
+	probeCalled := false
+	engineCalled := false
+	d.Relay = &RelayManager{Probe: func(context.Context) error {
+		probeCalled = true
+		return nil
+	}}
+	d.Engine = func(context.Context) (LifecycleEngine, error) {
+		engineCalled = true
+		return nil, errors.New("container engine must not be used on macOS")
+	}
+
+	state, err := Reconcile(context.Background(), d)
+	if err != nil || state != ProxyServing {
+		t.Fatalf("Reconcile = (%v, %v), want (ProxyServing, nil)", state, err)
+	}
+	if !probeCalled {
+		t.Fatal("macOS reconciliation did not probe the relay")
+	}
+	if engineCalled {
+		t.Fatal("macOS reconciliation called the container engine")
+	}
+}

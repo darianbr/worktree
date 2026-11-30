@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -13,7 +14,7 @@ import (
 	"strings"
 )
 
-const usage = "Usage: wtree up --port <1..65535> [--slug <slug>] | down [--slug <slug>] | status | version\n"
+const usage = "Usage: wtree up --port <1..65535> [--slug <slug>] | down [--slug <slug>] | status | proxy ensure | version\n"
 
 // Run executes one CLI invocation; status and help do not require a container engine.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps Dependencies) int {
@@ -26,6 +27,26 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps Depe
 	if args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		fmt.Fprint(stdout, usage)
 		return 0
+	}
+	if len(args) >= 2 && args[0] == "proxy" && args[1] == "relay-helper" {
+		if err := deps.RelayHelper(ctx, args[2:]); err != nil {
+			return fail(err)
+		}
+		return 0
+	}
+	if len(args) == 2 && args[0] == "proxy" && args[1] == "ensure" {
+		if deps.Relay == nil || deps.Relay.Ensure == nil {
+			return fail(errors.New("HTTPS relay is not configured"))
+		}
+		if err := deps.Relay.Ensure(ctx); err != nil {
+			return fail(err)
+		}
+		fmt.Fprintln(stdout, "HTTPS relay ready")
+		return 0
+	}
+	if args[0] == "proxy" {
+		fmt.Fprint(stderr, usage)
+		return fail(errors.New("usage: proxy ensure"))
 	}
 	if args[0] != "up" && args[0] != "down" && args[0] != "status" {
 		fmt.Fprint(stderr, usage)
@@ -116,8 +137,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps Depe
 		fmt.Fprintf(stdout, "https://%s.wtree.dev\n", resolved)
 		return 0
 	}
-	if _, err := Reconcile(ctx, deps); err != nil {
-		return fail(err)
+	if deps.Platform != "darwin" {
+		if _, err := Reconcile(ctx, deps); err != nil {
+			return fail(err)
+		}
 	}
 	if *slug != "" {
 		var err error
@@ -188,11 +211,59 @@ func DefaultDependencies() (Dependencies, error) {
 	if err != nil {
 		return Dependencies{}, err
 	}
-	return Dependencies{Paths: p, Registry: r, Git: ExecGit{}, Sudo: prodSudo, Engine: func(ctx context.Context) (LifecycleEngine, error) {
+	relayExecutable, err := os.Executable()
+	if err != nil {
+		return Dependencies{}, err
+	}
+	relayHelper := relayExecutable
+	relay := &RelayManager{Ensure: func(ctx context.Context) error {
+		stdin := io.Reader(os.Stdin)
+		stdout := io.Writer(os.Stdout)
+		stderr := io.Writer(os.Stderr)
+		stdinInfo, _ := os.Stdin.Stat()
+		hasTTY := stdinInfo != nil && stdinInfo.Mode()&os.ModeCharDevice != 0
+		return EnsureRelay(func() error {
+			return AuthorizeSudo(ctx, hasTTY, os.Getenv("SUDO_ASKPASS"), stdin, stdout, stderr, execSudoAuthorizationRunner{})
+		}, func() error {
+			config := []string{
+				"proxy", "relay-helper",
+				"--uid=" + strconv.Itoa(os.Getuid()),
+				"--gid=" + strconv.Itoa(os.Getgid()),
+				"--cert=" + p.Cert,
+				"--key=" + p.Key,
+				"--registry=" + p.Registry,
+			}
+			return LaunchRelay(ctx, relayHelper, config, execRelayLaunchRunner{})
+		})
+	}}
+	relay.Probe = ProbeRelay
+	return Dependencies{Paths: p, Registry: r, Git: ExecGit{}, Sudo: prodSudo, Relay: relay, Platform: runtime.GOOS, Engine: func(ctx context.Context) (LifecycleEngine, error) {
 		e, err := SelectEngine(ctx)
 		if err != nil {
 			return nil, err
 		}
 		return &e, nil
 	}}, nil
+}
+
+func (deps Dependencies) RelayHelper(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("relay-helper", flag.ContinueOnError)
+	flags.SetOutput(deps.Stderr)
+	uidText := flags.String("uid", "", "invoking user UID")
+	gidText := flags.String("gid", "", "invoking user GID")
+	cert := flags.String("cert", "", "TLS certificate")
+	key := flags.String("key", "", "TLS private key")
+	registry := flags.String("registry", "", "route registry")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("relay helper takes no positional arguments")
+	}
+	uid, uidErr := strconv.Atoi(*uidText)
+	gid, gidErr := strconv.Atoi(*gidText)
+	if uidErr != nil || gidErr != nil || *cert == "" || *key == "" || *registry == "" {
+		return errors.New("relay helper requires uid, gid, cert, key, and registry")
+	}
+	return RunRelayServer(uid, gid, *cert, *key, *registry)
 }
