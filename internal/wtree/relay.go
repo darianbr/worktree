@@ -2,11 +2,15 @@ package wtree
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
+	"time"
 )
 
 // SudoAuthorizationRunner executes the attached sudo authorization command.
@@ -37,10 +41,12 @@ func AuthorizeSudo(ctx context.Context, hasTTY bool, askpass string, stdin io.Re
 		return errors.New("sudo authorization runner is not configured")
 	}
 	env := os.Environ()
-	if askpass != "" {
+	args := []string{"sudo"}
+	if !hasTTY {
+		args = append(args, "-A")
 		env = append(env, "SUDO_ASKPASS="+askpass)
 	}
-	args := []string{"sudo", "-A", "-v"}
+	args = append(args, "-v")
 	if err := runner.Run(ctx, args, stdin, stdout, stderr, env); err != nil {
 		return fmt.Errorf("authorize sudo: %w", err)
 	}
@@ -105,4 +111,32 @@ func LaunchRelay(ctx context.Context, helperPath string, config []string, runner
 // RelayManager owns authorization and launch for the macOS HTTPS relay.
 type RelayManager struct {
 	Ensure func(context.Context) error
+	Probe  func(context.Context) error
+}
+
+// ProbeRelay verifies the local HTTPS relay without creating a route.
+func ProbeRelay(ctx context.Context) error {
+	return probeRelayAt(ctx, "127.0.0.1:443", "probe.wtree.dev", nil)
+}
+
+func probeRelayAt(ctx context.Context, address, serverName string, roots *x509.CertPool) error {
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	dialer := tls.Dialer{
+		NetDialer: &net.Dialer{},
+		Config: &tls.Config{
+			RootCAs:    roots,
+			ServerName: serverName,
+			MinVersion: tls.VersionTLS12,
+		},
+	}
+	conn, err := dialer.DialContext(probeCtx, "tcp", address)
+	if err != nil {
+		return fmt.Errorf("probe HTTPS relay at %s: %w", address, err)
+	}
+	if err := conn.Close(); err != nil {
+		return fmt.Errorf("close HTTPS relay probe connection: %w", err)
+	}
+	return nil
 }

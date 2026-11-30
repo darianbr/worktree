@@ -31,6 +31,8 @@ func StaleHint(err error) string {
 	switch {
 	case strings.Contains(msg, "bind") || strings.Contains(msg, "address already in use"):
 		return "run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443"
+	case strings.Contains(msg, "HTTPS relay"):
+		return "run: wtree proxy ensure"
 	case strings.Contains(msg, "pull") || strings.Contains(msg, "manifest"):
 		return "check network access to docker.io/library/caddy:2.11.9"
 	case strings.Contains(msg, "permission denied"):
@@ -40,15 +42,22 @@ func StaleHint(err error) string {
 	}
 }
 
-// Reconcile converges the container and on-disk Caddyfile to what the registry
-// says should be true. It runs at the start of every command so that any
-// failure mode (crash, kill, reboot, stale config) heals on the next action.
-// It does not take the registry lock around engine work: List takes its own
-// brief lock, and Registry calls must not nest.
+// Reconcile verifies the macOS relay or converges Linux's container and
+// Caddyfile to the registry. It does not hold the registry lock around engine
+// work: List takes its own brief lock, and Registry calls must not nest.
 func Reconcile(ctx context.Context, d Dependencies) (ProxyState, error) {
 	routes, err := d.Registry.List(ctx)
 	if err != nil {
 		return ProxyDown, err
+	}
+	if d.Platform == "darwin" {
+		if d.Relay == nil || d.Relay.Probe == nil {
+			return ProxyDown, errors.New("macOS HTTPS relay is not configured; run `wtree proxy ensure`")
+		}
+		if err := d.Relay.Probe(ctx); err != nil {
+			return ProxyDown, fmt.Errorf("HTTPS relay unavailable; run `wtree proxy ensure`: %w", err)
+		}
+		return ProxyServing, nil
 	}
 	if len(routes) == 0 {
 		// Nothing to serve. Without an engine configured there is nothing to

@@ -2,6 +2,7 @@ package wtree
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 )
@@ -61,5 +62,26 @@ func TestRemoveLastRouteRollbackRestarts(t *testing.T) {
 	}
 	if e.active != string(config) {
 		t.Fatalf("Caddyfile not restored: %q", e.active)
+	}
+}
+
+func TestActivateDarwinDoesNotUseContainerEngine(t *testing.T) {
+	d, _, _ := fixture(t)
+	d.Platform = "darwin"
+	engineCalled := false
+	d.Engine = func(context.Context) (LifecycleEngine, error) {
+		engineCalled = true
+		return nil, errors.New("container engine must not be used on macOS")
+	}
+
+	rollback, err := activate(context.Background(), d, []Route{{Slug: "alpha", Port: 8080, Worktree: "/work/alpha"}})
+	if err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	if engineCalled {
+		t.Fatal("macOS route activation called the container engine")
+	}
+	if rollback == nil {
+		t.Fatal("macOS activation did not return a rollback function")
 	}
 }

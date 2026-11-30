@@ -23,40 +23,25 @@ a publicly trusted wildcard certificate and two simultaneous Git worktree
 routes, including route removal. The separate Podman integration test below
 uses a self-signed certificate and high ports.
 
-macOS is **not validated or supported yet**: no real Mac test has been
-performed, and route activation is disabled there to avoid exposing a listener
-without a verified loopback boundary. The `wtree proxy ensure` relay path uses
-attached terminal sudo authentication or `SUDO_ASKPASS` for non-interactive
-sessions, then starts a detached privileged helper with `sudo -n`. The helper
-binds only `127.0.0.1:443` before dropping to the invoking UID/GID. Launch
-failures are reported directly rather than as readiness timeouts.
+On macOS, worktree routes use the native HTTPS relay and route registry; Docker
+and Podman networking are not part of this path. Run `wtree proxy ensure` as
+the normal user before starting routes. It uses interactive `sudo -v` in a
+terminal or `SUDO_ASKPASS` with `sudo -A -v` in a non-interactive session, then
+starts a detached helper with `sudo -n`. The helper binds only
+`127.0.0.1:443` before dropping to the invoking UID/GID. Do not run
+`sudo go run`: that starts the whole CLI as root and defeats the intended
+privilege drop. Launch failures are reported directly rather than as
+readiness timeouts.
 
-Before claiming macOS support, verify from an unprivileged shell:
-
-```sh
-wtree proxy ensure
-sudo -n true
-podman ps
-curl --resolve apple.wtree.dev:443:127.0.0.1 https://apple.wtree.dev/
-```
-
-Confirm the listener is bound only to `127.0.0.1`, the relay helper and main
-wtree process are unprivileged, Podman runs unprivileged, and no root-owned
-files are created in the wtree config directory. Docker Desktop 4.34 or later and its host-networking setting are
-intended prerequisites, but Docker Desktop implements host networking through
-its VM and does not guarantee that the host-side listener has the same
-loopback-only boundary as native Linux. Do not rely on it for LAN isolation;
-verify the actual host listener and loopback upstream behavior on a real Mac
-before use. Docker Desktop's Settings > Resources > Network > Enable host
-networking must be enabled and applied; check the setting after restart. Podman
-Machine on macOS is not validated either.
-
-No Docker smoke test or LAN-side isolation test has been run. The port-443
-smoke test verified that another loopback address refused connections; that
-alone does not establish LAN isolation. A separate Linux rootless Podman
-end-to-end Make smoke test used a locally built binary and the former local
-module with a React/Vite app, served it over trusted HTTPS, and verified route
-removal on Ctrl-C. It did not test the canonical remote fetch or release download.
+A macOS smoke test on 2026-11-30 verified the native route end to end: the
+helper ran as the invoking user, `lsof` showed only `127.0.0.1:443`, a route to
+a loopback test server returned HTTP 200 with TLS verification enabled, and
+removing the route returned the expected 404. Connecting to the Mac's LAN
+address on port 443 was refused. A connection attempt from a second LAN device
+has not been performed. Linux continues to use Docker or Podman with host
+networking; a separate Linux rootless Podman Make smoke test used a locally
+built binary and a React/Vite app, served it over trusted HTTPS, and verified
+route removal on Ctrl-C. It did not test the canonical remote fetch or release download.
 
 ## Certificate provisioning
 
@@ -135,13 +120,17 @@ be valid DNS labels of at most 63 characters. Every active slug is unique:
 even a repeated `up` from the same worktree fails without replacing the route.
 Run `down` first, or select another slug with `--slug`.
 
-`status` lists routes without requiring an engine. `down` removes the current
-worktree's route; if it owns several routes, specify `down --slug my-branch`.
-An absent route is safe to remove again. If the server exits separately, the
-route remains until `down` and requests can fail with an upstream error.
-Removing the last route does not stop or remove the persistent Caddy container.
-There is no wtree authentication or browser-origin filtering; applications
-remain responsible for their own protections.
+`status` with no routes exits without touching a proxy. With active routes,
+Linux reconciles Caddy and macOS probes the native relay; a stale macOS relay
+hint points to `wtree proxy ensure`. `down` removes the current worktree's
+route; if it owns several routes, specify `down --slug my-branch`. An absent
+route is safe to remove again, and macOS route cleanup works even if the relay
+is stopped. If the server exits separately, the route remains until `down` and
+requests can fail with an upstream error. Removing the last route does not
+stop the persistent Linux Caddy container. On macOS, the relay remains running
+after the last route; `wtree` currently has no relay-stop command. There is no
+wtree authentication or browser-origin filtering; applications remain
+responsible for their own protections.
 
 ## Local build
 

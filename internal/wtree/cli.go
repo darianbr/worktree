@@ -137,8 +137,10 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps Depe
 		fmt.Fprintf(stdout, "https://%s.wtree.dev\n", resolved)
 		return 0
 	}
-	if _, err := Reconcile(ctx, deps); err != nil {
-		return fail(err)
+	if deps.Platform != "darwin" {
+		if _, err := Reconcile(ctx, deps); err != nil {
+			return fail(err)
+		}
 	}
 	if *slug != "" {
 		var err error
@@ -234,7 +236,8 @@ func DefaultDependencies() (Dependencies, error) {
 			return LaunchRelay(ctx, relayHelper, config, execRelayLaunchRunner{})
 		})
 	}}
-	return Dependencies{Paths: p, Registry: r, Git: ExecGit{}, Sudo: prodSudo, Relay: relay, Engine: func(ctx context.Context) (LifecycleEngine, error) {
+	relay.Probe = ProbeRelay
+	return Dependencies{Paths: p, Registry: r, Git: ExecGit{}, Sudo: prodSudo, Relay: relay, Platform: runtime.GOOS, Engine: func(ctx context.Context) (LifecycleEngine, error) {
 		e, err := SelectEngine(ctx)
 		if err != nil {
 			return nil, err

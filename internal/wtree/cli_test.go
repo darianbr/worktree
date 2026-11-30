@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -547,6 +548,115 @@ func TestProxyEnsureSurfacesRelayLaunchError(t *testing.T) {
 	code := Run(context.Background(), []string{"proxy", "ensure"}, stdout, stderr, d)
 	if code != 1 || !strings.Contains(stderr.String(), "sudo: a password is required") {
 		t.Fatalf("exit=%d stderr=%q, want relay launch error", code, stderr.String())
+	}
+}
+
+func TestDefaultDependenciesConfigureRelayProbe(t *testing.T) {
+	t.Setenv("WTREE_CONFIG_DIR", t.TempDir())
+	deps, err := DefaultDependencies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deps.Platform != runtime.GOOS {
+		t.Fatalf("platform = %q, want %q", deps.Platform, runtime.GOOS)
+	}
+	if deps.Relay == nil || deps.Relay.Probe == nil {
+		t.Fatal("default dependencies do not configure relay probing")
+	}
+}
+
+func TestUpFailsWhenDarwinRelayUnavailable(t *testing.T) {
+	d, _, r := fixture(t)
+	d.Platform = "darwin"
+	probeCalled := false
+	engineCalled := false
+	d.Relay = &RelayManager{Probe: func(context.Context) error {
+		probeCalled = true
+		return errors.New("connection refused")
+	}}
+	d.Engine = func(context.Context) (LifecycleEngine, error) {
+		engineCalled = true
+		return nil, errors.New("container engine must not be used on macOS")
+	}
+
+	code, _, errOut := invoke(d, "up", "--port", "3000", "--slug", "mac-route")
+	if code != 1 || !strings.Contains(errOut, "wtree proxy ensure") {
+		t.Fatalf("up exit=%d stderr=%q, want relay setup guidance", code, errOut)
+	}
+	routes, err := r.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(routes) != 0 {
+		t.Fatalf("route was registered while relay was unavailable: %v", routes)
+	}
+	if !probeCalled {
+		t.Fatal("up did not probe the macOS relay")
+	}
+	if engineCalled {
+		t.Fatal("up called the container engine on macOS")
+	}
+}
+
+func TestDownRemovesDarwinRouteWhenRelayUnavailable(t *testing.T) {
+	d, _, r := fixture(t)
+	d.Platform = "darwin"
+	if err := r.Register(Route{Slug: "alpha", Port: 8080, Worktree: "/work/alpha"}); err != nil {
+		t.Fatal(err)
+	}
+	probeCalled := false
+	engineCalled := false
+	d.Relay = &RelayManager{Probe: func(context.Context) error {
+		probeCalled = true
+		return errors.New("connection refused")
+	}}
+	d.Engine = func(context.Context) (LifecycleEngine, error) {
+		engineCalled = true
+		return nil, errors.New("container engine must not be used on macOS")
+	}
+
+	code, _, errOut := invoke(d, "down", "--slug", "alpha")
+	if code != 0 {
+		t.Fatalf("down exit=%d stderr=%q", code, errOut)
+	}
+	routes, err := r.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(routes) != 0 {
+		t.Fatalf("route remains after down: %v", routes)
+	}
+	if probeCalled || engineCalled {
+		t.Fatalf("down dependencies called: probe=%t engine=%t", probeCalled, engineCalled)
+	}
+}
+
+func TestStatusReportsDarwinRelayUnavailable(t *testing.T) {
+	d, _, r := fixture(t)
+	d.Platform = "darwin"
+	if err := r.Register(Route{Slug: "alpha", Port: 8080, Worktree: "/work/alpha"}); err != nil {
+		t.Fatal(err)
+	}
+	probeCalled := false
+	engineCalled := false
+	d.Relay = &RelayManager{Probe: func(context.Context) error {
+		probeCalled = true
+		return errors.New("connection refused")
+	}}
+	d.Engine = func(context.Context) (LifecycleEngine, error) {
+		engineCalled = true
+		return nil, errors.New("container engine must not be used on macOS")
+	}
+
+	code, out, _ := invoke(d, "status")
+	if code != 1 || !strings.Contains(out, "stale (proxy down)") || !strings.Contains(out, "wtree proxy ensure") {
+		t.Fatalf("status exit=%d output=%q, want stale relay status and setup hint", code, out)
+	}
+	if !probeCalled {
+		t.Fatal("status did not probe the macOS relay")
+	}
+	if engineCalled {
+		t.Fatal("status called the container engine on macOS")
 	}
 }
 

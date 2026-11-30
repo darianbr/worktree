@@ -3,10 +3,19 @@ package wtree
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
 	"io"
+	"math/big"
+	"net"
 	"strings"
 	"testing"
+	"time"
 )
 
 type recordingSudoRunner struct {
@@ -37,8 +46,8 @@ func TestSudoAuthorizationUsesAttachedTerminal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AuthorizeSudo: %v", err)
 	}
-	if got := strings.Join(runner.args, " "); got != "sudo -A -v" {
-		t.Fatalf("sudo args = %q, want %q", got, "sudo -A -v")
+	if got := strings.Join(runner.args, " "); got != "sudo -v" {
+		t.Fatalf("sudo args = %q, want %q", got, "sudo -v")
 	}
 	if runner.stdin != stdin || runner.stdout != stdout || runner.stderr != stderr {
 		t.Fatal("sudo authorization did not preserve terminal I/O")
@@ -201,4 +210,84 @@ func TestRelayLaunchUsesSudoBackgroundMode(t *testing.T) {
 	if got := strings.Join(launcher.args, " "); got != "sudo -n -b /usr/local/bin/wtree proxy relay-helper" {
 		t.Fatalf("launch args = %q", got)
 	}
+}
+
+func TestProbeRelayCompletesVerifiedTLSHandshake(t *testing.T) {
+	cert, roots := relayTestCertificate(t, "probe.wtree.dev")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	tlsListener := tls.NewListener(listener, &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	})
+	serverResult := make(chan error, 1)
+	go func() {
+		conn, err := tlsListener.Accept()
+		if err != nil {
+			serverResult <- err
+			return
+		}
+		defer conn.Close()
+		serverResult <- conn.(*tls.Conn).Handshake()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := probeRelayAt(ctx, listener.Addr().String(), "probe.wtree.dev", roots); err != nil {
+		t.Fatalf("probeRelayAt: %v", err)
+	}
+	if err := <-serverResult; err != nil {
+		t.Fatalf("TLS server handshake: %v", err)
+	}
+}
+
+func TestProbeRelayRejectsUnreachableEndpoint(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := probeRelayAt(ctx, address, "probe.wtree.dev", nil); err == nil {
+		t.Fatal("probeRelayAt succeeded without a relay listener")
+	}
+}
+
+func relayTestCertificate(t *testing.T, dnsName string) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: dnsName},
+		DNSNames:              []string{dnsName},
+		NotBefore:             time.Now().Add(-time.Minute),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: cert}, roots
 }
