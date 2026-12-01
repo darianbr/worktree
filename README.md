@@ -132,12 +132,30 @@ after the last route; `wtree` currently has no relay-stop command. There is no
 wtree authentication or browser-origin filtering; applications remain
 responsible for their own protections.
 
-## Local build
+## Developer-only sections
+
+The following sections are intended for developers working on `wtree` itself,
+and not for general users of `wtree`.
+
+### Local build
 
 With Go 1.26 or newer, build the CLI with `go build -o wtree ./cmd/wtree`.
 Run the checks with `go test ./...` and `go vet ./...`.
 
-## Manual testing
+### Manual testing
+
+To build the CLI for development, with Go 1.26 or newer, run these commands:
+
+```sh
+git clone https://github.com/darianbr/worktree
+cd worktree
+go build -o wtree ./cmd/wtree
+```
+
+This fetches the latest source and builds the `wtree` binary. To build for a
+specific version, check out the corresponding tag or commit first.
+
+### Manual test upstreams
 
 The repository includes a small loopback-only HTTP server for exercising
 multiple routes. Start each instance in a separate terminal, choosing a
@@ -160,7 +178,20 @@ proxy. Keep the directory and key owner-only, and never commit the files.
 Use the Linux port-443 and SELinux precautions above and below; this server
 does not bypass them.
 
-## Make integration
+### Make integration
+
+The repository root Makefile uses the canonical `darianbr/makefiles` wtree
+module. Its simple project targets are:
+
+```sh
+make start                  # download/use wtree, register the route, and start the server
+make start 3001 my-slug     # positional port and slug
+make routes                 # list registered routes
+make stop                   # remove the route
+make stop my-slug           # remove a specific slug
+make wtree machine start    # start/reconcile the Caddy machine or macOS relay
+make wtree machine stop     # stop Caddy; macOS relay stop is unsupported
+```
 
 The wtree module is maintained in the canonical `darianbr/makefiles`
 repository. Add this to the consumer's Makefile (recipe lines require tabs):
@@ -273,3 +304,21 @@ uses the standard `sha256sum` format and covers all four archives. Run
 `bash scripts/check-release-assets.sh dist 0.1.0` to validate them, or run
 the script without arguments for its offline self-test. No certificates,
 keys, or DNS credentials are included in release archives.
+
+## Runtime requirements
+
+The `wtree` command requires a POSIX-like environment. It is known to work
+in:
+
+- Linux (with systemd)
+- macOS
+
+It is not supported in other environments, such as:
+
+- Windows
+- Unprivileged containers without `CAP_SYS_ADMIN`
+- WSL 1
+
+In particular, WSL 2 is **not** supported due to its use of a real Linux kernel
+with an incompatible configuration. Use a native Linux installation or a VM
+with bridged networking instead.

@@ -667,3 +667,52 @@ func TestRelayHelperRejectsMissingArguments(t *testing.T) {
 		t.Fatalf("exit=%d stderr=%q, want relay helper argument error", code, stderr.String())
 	}
 }
+
+func TestMachineStartAndStopLinux(t *testing.T) {
+	d, e, r := fixture(t)
+	d.Platform = "linux"
+
+	code, out, errOut := invoke(d, "machine", "start")
+	if code != 0 {
+		if code != 0 {
+			t.Fatalf("machine start with no routes: %d %q", code, errOut)
+		}
+	}
+
+	route := Route{Slug: "alpha", Port: 8080, Worktree: "/work/alpha"}
+	if err := r.Register(route); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = invoke(d, "machine", "start")
+	if code != 0 || !strings.Contains(out, "Proxy machine started") {
+		t.Fatalf("machine start with route: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	code, out, errOut = invoke(d, "machine", "stop")
+	if code != 0 || !strings.Contains(out, "Proxy machine stopped") {
+		t.Fatalf("machine stop: code=%d out=%q err=%q", code, out, errOut)
+	}
+	if e.state != ContainerStopped {
+		t.Fatalf("machine stop state=%v, want stopped", e.state)
+	}
+}
+
+func TestMachineStartDarwinUsesRelay(t *testing.T) {
+	d, _, _ := fixture(t)
+	d.Platform = "darwin"
+	called := false
+	d.Relay = &RelayManager{Ensure: func(context.Context) error {
+		called = true
+		return nil
+	}}
+
+	code, out, errOut := invoke(d, "machine", "start")
+	if code != 0 || !strings.Contains(out, "HTTPS relay ready") || !called {
+		t.Fatalf("darwin machine start: code=%d out=%q err=%q relay=%t", code, out, errOut, called)
+	}
+
+	code, _, errOut = invoke(d, "machine", "stop")
+	if code == 0 || !strings.Contains(errOut, "relay stop is not supported") {
+		t.Fatalf("darwin machine stop: code=%d err=%q", code, errOut)
+	}
+}

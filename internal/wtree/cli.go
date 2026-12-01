@@ -14,7 +14,7 @@ import (
 	"strings"
 )
 
-const usage = "Usage: wtree up --port <1..65535> [--slug <slug>] | down [--slug <slug>] | status | proxy ensure | version\n"
+const usage = "Usage: wtree up --port <1..65535> [--slug <slug>] | down [--slug <slug>] | status | machine start | machine stop | proxy ensure | version\n"
 
 // Run executes one CLI invocation; status and help do not require a container engine.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps Dependencies) int {
@@ -44,11 +44,63 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps Depe
 		fmt.Fprintln(stdout, "HTTPS relay ready")
 		return 0
 	}
+	if len(args) == 2 && args[0] == "machine" {
+		switch args[1] {
+		case "start":
+			if deps.Platform == "darwin" {
+				if deps.Relay == nil || deps.Relay.Ensure == nil {
+					return fail(errors.New("HTTPS relay is not configured"))
+				}
+				if err := deps.Relay.Ensure(ctx); err != nil {
+					return fail(err)
+				}
+				fmt.Fprintln(stdout, "HTTPS relay ready")
+				return 0
+			}
+			routes, err := deps.Registry.List(ctx)
+			if err != nil {
+				return fail(err)
+			}
+			if len(routes) == 0 {
+				fmt.Fprintln(stdout, "No active routes")
+				return 0
+			}
+			if _, err := Reconcile(ctx, deps); err != nil {
+				return fail(err)
+			}
+			fmt.Fprintln(stdout, "Proxy machine started")
+			return 0
+		case "stop":
+			if deps.Platform == "darwin" {
+				return fail(errors.New("macOS relay stop is not supported; remove routes to stop access"))
+			}
+			if deps.Engine == nil {
+				return fail(errors.New("container engine is not configured"))
+			}
+			engine, err := deps.Engine(ctx)
+			if err != nil {
+				return fail(err)
+			}
+			state, err := engine.State(ctx)
+			if err != nil {
+				return fail(err)
+			}
+			if state == ContainerRunning {
+				if err := engine.Stop(ctx); err != nil {
+					return fail(fmt.Errorf("stop Caddy: %w", err))
+				}
+			}
+			fmt.Fprintln(stdout, "Proxy machine stopped")
+			return 0
+		default:
+			return fail(errors.New("usage: machine start|stop"))
+		}
+	}
 	if args[0] == "proxy" {
 		fmt.Fprint(stderr, usage)
 		return fail(errors.New("usage: proxy ensure"))
 	}
-	if args[0] != "up" && args[0] != "down" && args[0] != "status" {
+	if args[0] != "up" && args[0] != "down" && args[0] != "status" && args[0] != "machine" {
 		fmt.Fprint(stderr, usage)
 		return fail(fmt.Errorf("unknown command %q", args[0]))
 	}
