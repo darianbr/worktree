@@ -184,9 +184,13 @@ The repository root Makefile uses the canonical `darianbr/makefiles` wtree
 module. Its simple project targets are:
 
 ```sh
-make start       # download/use wtree, register the route, and start the server
-make routes      # list registered routes
-make stop        # remove the route
+make start                  # download/use wtree, register the route, and start the server
+make start 3001 my-slug     # positional port and slug
+make routes                 # list registered routes
+make stop                   # remove the route
+make stop my-slug           # remove a specific slug
+make wtree machine start    # start/reconcile the Caddy machine or macOS relay
+make wtree machine stop     # stop Caddy; macOS relay stop is unsupported
 ```
 
 The wtree module is maintained in the canonical `darianbr/makefiles`
