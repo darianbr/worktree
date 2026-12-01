@@ -1,3 +1,4 @@
 /wtree
 /dist/
-/.certs//.makefiles/
+/.certs/
+/.makefiles/
