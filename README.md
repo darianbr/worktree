@@ -178,24 +178,16 @@ proxy. Keep the directory and key owner-only, and never commit the files.
 Use the Linux port-443 and SELinux precautions above and below; this server
 does not bypass them.
 
-### Example server with Make module workflow
+### Make integration
 
-For a complete example that combines a loopback test server and `darianbr/makefiles`
-module commands, see `examples/wtree-make-test-server/`.
-
-From that directory:
+The repository root Makefile uses the canonical `darianbr/makefiles` wtree
+module. Its simple project targets are:
 
 ```sh
-make server
-make route-up
-make route-status
-make route-down
+make start       # download/use wtree, register the route, and start the server
+make routes      # list registered routes
+make stop        # remove the route
 ```
-
-This example auto-fetches `.makefiles/modules/wtree/Makefile` on first module
-invocation and keeps generated module artifacts under `.makefiles/`.
-
-### Make integration
 
 The wtree module is maintained in the canonical `darianbr/makefiles`
 repository. Add this to the consumer's Makefile (recipe lines require tabs):
