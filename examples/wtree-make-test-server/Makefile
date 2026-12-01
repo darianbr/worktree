@@ -5,6 +5,8 @@ WTREE_CERT_DIR ?= $(CURDIR)/.certs
 WTREE_CERT_FILE ?= $(WTREE_CERT_DIR)/fullchain.pem
 WTREE_KEY_FILE ?= $(WTREE_CERT_DIR)/privkey.pem
 WTREE_SELINUX_RELABEL ?= 1
+WTREE_BIN ?= $(CURDIR)/.makefiles/tools/wtree-dev
+export WTREE_BIN
 
 -include .makefiles/modules/wtree/Makefile
 
@@ -43,25 +45,18 @@ ensure-non-root:
 		exit 1; \
 	fi
 
-.PHONY: preflight-linux-low-port
-preflight-linux-low-port:
-	@if [[ "$$(uname -s)" = "Linux" ]]; then \
-		threshold="$$(sysctl -n net.ipv4.ip_unprivileged_port_start 2>/dev/null || echo unknown)"; \
-		if [[ "$$threshold" != "unknown" && "$$threshold" -gt "443" ]]; then \
-			echo "route-up blocked: rootless containers cannot bind 443 while"; \
-			echo "net.ipv4.ip_unprivileged_port_start=$$threshold."; \
-			echo "Run this once as an administrator:"; \
-			echo "  sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443"; \
-			exit 1; \
-		fi; \
-	fi
+
+.PHONY: build-wtree
+build-wtree:
+	@mkdir -p "$(CURDIR)/.makefiles/tools"
+	@cd "$(CURDIR)/../.." && go build -o "$(CURDIR)/.makefiles/tools/wtree-dev" ./cmd/wtree
 
 .PHONY: server
 server:
 	go run . --port $(WTREE_PORT) --name $(SERVER_NAME)
 
 .PHONY: route-up
-route-up: ensure-non-root preflight-linux-low-port certs
+route-up: ensure-non-root build-wtree certs
 	@out_file="$$(mktemp)"; \
 	if $(MAKE) wtree up \
 		WTREE_PORT=$(WTREE_PORT) \
@@ -80,20 +75,16 @@ route-up: ensure-non-root preflight-linux-low-port certs
 			echo "  1) make route-down WTREE_SLUG=$${WTREE_SLUG}"; \
 			echo "  2) make route-up WTREE_SLUG=<new-slug>"; \
 		else \
-			echo "route-up failed. Common host fixes:"; \
-			echo "  1) Ensure port 443 is available"; \
-			echo "  2) For rootless Podman on Linux, allow low ports:"; \
-			echo "     sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443"; \
-			echo "  3) Check proxy status: make route-status"; \
+			echo "route-up failed. Check proxy status: make route-status"; \
 		fi; \
 		rm -f "$$out_file"; \
 		exit 1; \
 	fi
 
 .PHONY: route-down
-route-down: ensure-non-root
+route-down: ensure-non-root build-wtree
 	$(MAKE) wtree down WTREE_SLUG=$(WTREE_SLUG)
 
 .PHONY: route-status
-route-status: ensure-non-root
+route-status: ensure-non-root build-wtree
 	$(MAKE) wtree status

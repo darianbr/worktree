@@ -30,9 +30,9 @@ make route-up
 do not exist, and passes them to the `wtree` module as `WTREE_CERT_FILE` and
 `WTREE_KEY_FILE`.
 
-On Linux with rootless Podman, the example also preflights
-`net.ipv4.ip_unprivileged_port_start` and stops early with the exact one-time
-sysctl fix command when low ports are blocked.
+On Linux with rootless Podman, `wtree` requests elevation only if the kernel
+threshold blocks port 443. It restores the original threshold when the final
+route is removed.
 
 3. Check routing status:
 
