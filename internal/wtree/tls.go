@@ -51,44 +51,114 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	return os.Rename(name, path)
 }
 
+// writeFileNewAtomic installs a staged file without replacing an existing path,
+// including a symlink created after the initial CA checks.
+func writeFileNewAtomic(path string, data []byte, mode os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	defer os.Remove(name)
+	if err = f.Chmod(mode); err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Link(name, path)
+}
+
 type caMaterial struct {
 	key  *ecdsa.PrivateKey
 	cert *x509.Certificate
 }
 
-func loadCA(p Paths) (caMaterial, bool) {
+func loadCA(p Paths) (caMaterial, bool, error) {
 	var m caMaterial
-	keyData, err := os.ReadFile(filepath.Join(p.Dir, "tls", "ca.key"))
-	if err != nil {
-		return m, false
+	tlsDir := filepath.Join(p.Dir, "tls")
+	refuse := func(reason string, args ...any) (caMaterial, bool, error) {
+		return m, false, fmt.Errorf("refusing to replace or use existing CA material in %s: %s; inspect and repair or restore the CA pair before retrying", tlsDir, fmt.Sprintf(reason, args...))
 	}
-	certData, err := os.ReadFile(filepath.Join(p.Dir, "tls", "ca.pem"))
+	if info, err := os.Lstat(tlsDir); err == nil {
+		if !info.IsDir() {
+			return refuse("TLS directory is not a real directory")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return refuse("cannot inspect TLS directory: %v", err)
+	}
+	keyPath := filepath.Join(tlsDir, "ca.key")
+	certPath := filepath.Join(tlsDir, "ca.pem")
+	present := [2]bool{}
+	for i, path := range []string{keyPath, certPath} {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return refuse("cannot inspect %s: %v", path, err)
+		}
+		if !info.Mode().IsRegular() {
+			return refuse("%s is not a regular file (symlinks are not supported)", path)
+		}
+		present[i] = true
+	}
+	if !present[0] && !present[1] {
+		return m, false, nil
+	}
+	if !present[0] || !present[1] {
+		return refuse("both ca.key and ca.pem are required")
+	}
+	keyData, err := os.ReadFile(keyPath)
 	if err != nil {
-		return m, false
+		return refuse("cannot read %s: %v", keyPath, err)
+	}
+	certData, err := os.ReadFile(certPath)
+	if err != nil {
+		return refuse("cannot read %s: %v", certPath, err)
 	}
 	keyBlock, _ := pem.Decode(keyData)
 	if keyBlock == nil || keyBlock.Type != "PRIVATE KEY" {
-		return m, false
+		return refuse("%s is not a supported PKCS#8 private key", keyPath)
 	}
 	parsedKey, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
 	if err != nil {
-		return m, false
+		return refuse("invalid CA private key in %s: %v", keyPath, err)
 	}
 	ecdsaKey, ok := parsedKey.(*ecdsa.PrivateKey)
 	if !ok {
-		return m, false
+		return refuse("unsupported CA private key type in %s (ECDSA required)", keyPath)
 	}
 	certBlock, _ := pem.Decode(certData)
-	if certBlock == nil {
-		return m, false
+	if certBlock == nil || certBlock.Type != "CERTIFICATE" {
+		return refuse("%s is not a PEM certificate", certPath)
 	}
 	cert, err := x509.ParseCertificate(certBlock.Bytes)
-	if err != nil || !cert.IsCA {
-		return m, false
+	if err != nil {
+		return refuse("invalid CA certificate in %s: %v", certPath, err)
+	}
+	if !cert.IsCA || !cert.BasicConstraintsValid || (cert.KeyUsage != 0 && cert.KeyUsage&x509.KeyUsageCertSign == 0) {
+		return refuse("%s is not a usable CA certificate", certPath)
+	}
+	if now := time.Now(); now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
+		return refuse("CA certificate %s is expired or not yet valid", certPath)
+	}
+	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || !pub.Equal(&ecdsaKey.PublicKey) {
+		return refuse("CA certificate and private key do not match")
 	}
 	m.key = ecdsaKey
 	m.cert = cert
-	return m, true
+	return m, true, nil
 }
 
 func generateCA(now time.Time) (caMaterial, error) {
@@ -160,10 +230,12 @@ func ProvisionTLS(p Paths, hint io.Writer) (bool, error) {
 		return false, fmt.Errorf("custom TLS certificate and key must be supplied and valid; refusing to generate or overwrite them: %w", err)
 	}
 	now := time.Now()
-	ca, reused := loadCA(p)
+	ca, reused, err := loadCA(p)
+	if err != nil {
+		return false, err
+	}
 	generatedCA := false
 	if !reused {
-		var err error
 		ca, err = generateCA(now)
 		if err != nil {
 			return false, err
@@ -180,11 +252,11 @@ func ProvisionTLS(p Paths, hint io.Writer) (bool, error) {
 		if err != nil {
 			return false, fmt.Errorf("encode CA key: %w", err)
 		}
-		if err := writeFileAtomic(filepath.Join(tlsDir, "ca.key"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0600); err != nil {
-			return false, fmt.Errorf("write CA key: %w", err)
+		if err := writeFileNewAtomic(filepath.Join(tlsDir, "ca.key"), pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0600); err != nil {
+			return false, fmt.Errorf("write new CA key without overwriting existing material: %w", err)
 		}
-		if err := writeFileAtomic(filepath.Join(tlsDir, "ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.cert.Raw}), 0644); err != nil {
-			return false, fmt.Errorf("write CA certificate: %w", err)
+		if err := writeFileNewAtomic(filepath.Join(tlsDir, "ca.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.cert.Raw}), 0644); err != nil {
+			return false, fmt.Errorf("write new CA certificate without overwriting existing material (CA pair may be incomplete; inspect it before retrying): %w", err)
 		}
 	}
 	if err := writeFileAtomic(p.Cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}), 0600); err != nil {

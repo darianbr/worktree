@@ -51,8 +51,11 @@ files are under the user's configuration directory:
 
 | Platform | Configuration directory |
 |----------|-------------------------|
-| Linux | `${XDG_CONFIG_HOME:-$HOME/.config}/wtree` |
-| macOS | `$HOME/Library/Application Support/wtree` |
+| Linux and macOS | `${XDG_CONFIG_HOME:-$HOME/.config}/wtree` |
+
+`XDG_CONFIG_HOME`, when set, must be absolute. Without it, `HOME` must be
+absolute. Earlier macOS releases used `$HOME/Library/Application Support/wtree`;
+see the migration procedure below before switching.
 
 The certificate and key default to `tls/fullchain.pem` and `tls/privkey.pem`
 under that directory. The local CA certificate and private key are
@@ -116,6 +119,58 @@ Stopping the relay leaves routes registered; start it again to serve them.
 Removing the last route does not stop the relay. There is no wtree
 authentication or browser-origin filtering; applications remain responsible for
 their own protections.
+
+## Migrating an existing macOS configuration
+
+The migration command in this checkout is not yet available on macOS: ACL
+safety checks and macOS runtime verification are still outstanding. Do not
+attempt the procedure below until a migration-capable version is available.
+
+Migration is explicit and does not start the proxy; wtree does not merge
+configurations or replace an existing destination, even an empty directory. First stop the old
+relay and all old wtree commands and helpers. For example, with the old binary
+or a binary supporting `stop`, use the legacy directory explicitly:
+
+```sh
+WTREE_CONFIG_DIR="$HOME/Library/Application Support/wtree" wtree stop
+```
+
+Confirm that the old relay and its helpers are stopped and port 443 is free.
+Migration checks the loopback port by attempting a local TCP connection; it
+does not bind port 443. Do not terminate an unrelated listener. Older v0.2
+helpers can start without honoring the newer locks: wtree cannot prove one
+will not start later, so keep
+all old binaries and helpers stopped during and after migration. Back up the
+legacy directory privately, including its private keys, before proceeding.
+
+With `WTREE_CONFIG_DIR`, `WTREE_CERT_FILE` and `WTREE_KEY_FILE` unset, run a
+version of wtree that supports migration:
+
+```sh
+wtree migrate-config
+```
+
+If `XDG_CONFIG_HOME` is set, the destination is its `wtree` subdirectory;
+otherwise it is `$HOME/.config/wtree`. The command retains the legacy files
+as a backup and copies the persistent route and TLS state without regenerating
+keys. After migration, verify the routes and TLS identity before starting the
+relay. Use `WTREE_CONFIG_DIR` only when intentionally selecting a configuration;
+it bypasses automatic legacy detection and is not accepted by migration.
+Migration also refuses explicit TLS path overrides; review them separately.
+Terminal, GUI and launchd processes must use the same `XDG_CONFIG_HOME` to
+select the same configuration.
+
+Migration assumes other processes running under your user account are trusted.
+It cannot prevent a malicious same-user process from replacing lock files or
+changing configuration while migration is running.
+
+If the destination already exists, or the legacy data changes after migration,
+wtree requires manual reconciliation instead of overwriting or merging either
+copy. Stop all versions first, securely back up both directories, then decide
+which state to retain; private key files and migration metadata are sensitive.
+Returning to an older binary can change the legacy copy and cause the two
+configurations to diverge. Do not remove a copy or marker until the desired
+routes, certificates and trust are verified and the conflict is understood.
 
 ## Migration from the Linux Caddy container
 
