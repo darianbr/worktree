@@ -23,6 +23,9 @@ func TestRenderCaddyfile(t *testing.T) {
 	if routes[0].Slug != "zebra" {
 		t.Fatal("renderer mutated caller slice")
 	}
+	if !strings.Contains(config, "https://*.wtree.dev") || !strings.Contains(config, "respond \"No active route\" 404") {
+		t.Errorf("missing wildcard catch-all in %s", config)
+	}
 }
 
 func TestRenderCaddyfileRejectsInvalidRoute(t *testing.T) {

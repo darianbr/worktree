@@ -152,7 +152,7 @@ func (r *Registry) Register(route Route) error {
 	return r.Transaction(context.Background(), func(routes []Route) ([]Route, error) {
 		for _, existing := range routes {
 			if existing.Slug == route.Slug {
-				return nil, fmt.Errorf("slug %q is already active; use --slug <alternative>", route.Slug)
+				return nil, fmt.Errorf("slug %q is already active; choose another slug", route.Slug)
 			}
 		}
 		return append(routes, route), nil

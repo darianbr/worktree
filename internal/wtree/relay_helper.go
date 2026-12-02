@@ -10,9 +10,10 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
-
-	"golang.org/x/sys/unix"
+	"syscall"
+	"time"
 )
 
 // RelaySocket is the already-bound loopback socket passed across the
@@ -32,6 +33,9 @@ type RelayHelperHooks struct {
 // RunRelayHelper always binds before dropping privileges. A failed drop closes
 // the socket and prevents serving from starting.
 func RunRelayHelper(uid, gid int, hooks RelayHelperHooks) error {
+	if uid <= 0 || gid <= 0 {
+		return errors.New("relay helper requires a non-root UID and GID")
+	}
 	if hooks.Bind == nil || hooks.Drop == nil || hooks.Serve == nil {
 		return errors.New("relay helper bind, drop, and serve hooks are required")
 	}
@@ -58,13 +62,15 @@ func ProductionRelayHelperHooks(serve func(RelaySocket) error) RelayHelperHooks 
 			return net.Listen("tcp4", address)
 		},
 		Drop: func(uid, gid int) error {
-			if err := unix.Setgroups([]int{}); err != nil {
+			// syscall.Setgroups applies the Linux credential change to every Go
+			// thread; x/sys/unix.Setgroups only changes the calling thread.
+			if err := syscall.Setgroups([]int{}); err != nil {
 				return err
 			}
-			if err := unix.Setgid(gid); err != nil {
+			if err := syscall.Setgid(gid); err != nil {
 				return err
 			}
-			if err := unix.Setuid(uid); err != nil {
+			if err := syscall.Setuid(uid); err != nil {
 				return err
 			}
 			return nil
@@ -73,17 +79,58 @@ func ProductionRelayHelperHooks(serve func(RelaySocket) error) RelayHelperHooks 
 	}
 }
 
-// RunRelayServer starts the macOS privileged relay helper. It is kept behind
-// the hidden `proxy relay-helper` subcommand and is never started by the
+// RunRelayServer starts the privileged relay helper. It is kept behind
+// the hidden `relay-helper` subcommand and is never started by the
 // unprivileged main process directly.
 func RunRelayServer(uid, gid int, certFile, keyFile, registryFile string) error {
+	return runRelayServer(uid, gid, certFile, keyFile, registryFile, func() {})
+}
+
+// RunGuardedRelayServer is the detached helper entry point. The ticket prevents
+// a delayed sudo child from binding after its initiating start has been stopped.
+func RunGuardedRelayServer(uid, gid int, certFile, keyFile, registryFile, ticket string) error {
+	return runRelayWithTicket(registryFile, ticket, func(ready func()) error {
+		return runRelayServer(uid, gid, certFile, keyFile, registryFile, ready)
+	})
+}
+
+func runRelayServer(uid, gid int, certFile, keyFile, registryFile string, ready func()) error {
+	hooks := ProductionRelayHelperHooks(func(socket RelaySocket) error {
+		listener, ok := socket.(net.Listener)
+		if !ok {
+			return errors.New("relay socket does not implement net.Listener")
+		}
+		return serveNativeRelayReady(listener, certFile, keyFile, registryFile, ready)
+	})
+	return RunRelayHelper(uid, gid, hooks)
+}
+
+func relayHandler(registryFile string) http.Handler {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		host := req.Host
-		if colon := strings.IndexByte(host, ':'); colon >= 0 {
-			host = host[:colon]
+		host := strings.ToLower(req.Host)
+		if strings.Contains(host, ":") {
+			var err error
+			host, _, err = net.SplitHostPort(host)
+			if err != nil {
+				http.NotFound(w, req)
+				return
+			}
+		}
+		host = strings.TrimSuffix(host, ".")
+		if !strings.HasSuffix(host, ".wtree.dev") {
+			http.NotFound(w, req)
+			return
 		}
 		host = strings.TrimSuffix(host, ".wtree.dev")
+		if slug, err := ResolveSlug(host, ""); err != nil || slug != host {
+			http.NotFound(w, req)
+			return
+		}
 		data, err := os.ReadFile(registryFile)
+		if errors.Is(err, os.ErrNotExist) {
+			http.NotFound(w, req)
+			return
+		}
 		if err != nil {
 			http.Error(w, "route registry unavailable", http.StatusServiceUnavailable)
 			return
@@ -97,32 +144,85 @@ func RunRelayServer(uid, gid int, certFile, keyFile, registryFile string) error 
 			return
 		}
 		for _, route := range file.Routes {
-			if route.Slug == host {
+			if route.Slug == host && route.Port != 0 {
 				target, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", route.Port))
-				httputil.NewSingleHostReverseProxy(target).ServeHTTP(w, req)
+				proxy := &httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) {
+					r.SetURL(target)
+					r.Out.Host = r.In.Host
+					r.SetXForwarded()
+				}}
+				proxy.ServeHTTP(w, req)
 				return
 			}
 		}
 		http.NotFound(w, req)
 	})
+	return handler
+}
 
-	hooks := ProductionRelayHelperHooks(func(socket RelaySocket) error {
-		pair, err := tls.LoadX509KeyPair(certFile, keyFile)
-		if err != nil {
+func serveNativeRelay(listener net.Listener, certFile, keyFile, registryFile string) error {
+	return serveNativeRelayReady(listener, certFile, keyFile, registryFile, func() {})
+}
+
+func serveNativeRelayReady(listener net.Listener, certFile, keyFile, registryFile string, ready func()) error {
+	pair, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return err
+	}
+	if err := privateRelayDir(filepath.Dir(registryFile)); err != nil {
+		return err
+	}
+	socketPath := relaySocketPath(registryFile)
+	if info, err := os.Lstat(socketPath); err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return fmt.Errorf("relay control path %s is not a socket", socketPath)
+		}
+		if conn, err := net.DialTimeout("unix", socketPath, time.Second); err == nil {
+			conn.Close()
+			return errors.New("relay control socket is already in use")
+		}
+		if err := os.Remove(socketPath); err != nil {
 			return err
 		}
-		listener, ok := socket.(net.Listener)
-		if !ok {
-			return errors.New("relay socket does not implement net.Listener")
-		}
-		server := &http.Server{
-			Handler: handler,
-			TLSConfig: &tls.Config{
-				Certificates: []tls.Certificate{pair},
-				MinVersion:   tls.VersionTLS12,
-			},
-		}
-		return server.ServeTLS(listener, certFile, keyFile)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	control, err := net.Listen("unix", socketPath)
+	if err != nil {
+		return fmt.Errorf("listen on relay control socket: %w", err)
+	}
+	defer control.Close()
+	if err := os.Chmod(socketPath, 0600); err != nil {
+		return err
+	}
+	stop := make(chan struct{}, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /info", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(relayInfo{Registry: registryFile, Cert: certFile, Key: keyFile, Address: listener.Addr().String()})
 	})
-	return RunRelayHelper(uid, gid, hooks)
+	mux.HandleFunc("POST /stop", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case stop <- struct{}{}:
+		default:
+		}
+	})
+	controlServer := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	defer controlServer.Close()
+	go controlServer.Serve(control)
+	server := &http.Server{Handler: relayHandler(registryFile), ReadHeaderTimeout: 10 * time.Second, TLSConfig: &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}}
+	done := make(chan error, 1)
+	go func() { done <- server.ServeTLS(listener, "", "") }()
+	ready()
+	select {
+	case <-stop:
+		err := server.Close()
+		_ = listener.Close()
+		return err
+	case err := <-done:
+		return err
+	}
 }

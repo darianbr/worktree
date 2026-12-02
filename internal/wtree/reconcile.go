@@ -29,14 +29,12 @@ func stateLabel(s ProxyState) string {
 func StaleHint(err error) string {
 	msg := err.Error()
 	switch {
+	case strings.Contains(msg, "HTTPS relay"):
+		return "run: wtree start"
+	case strings.Contains(msg, "start the route server"):
+		return msg
 	case strings.Contains(msg, "bind") || strings.Contains(msg, "address already in use"):
 		return "run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443"
-	case strings.Contains(msg, "HTTPS relay"):
-		return "run: wtree proxy ensure"
-	case strings.Contains(msg, "pull") || strings.Contains(msg, "manifest"):
-		return "check network access to docker.io/library/caddy:2.11.9"
-	case strings.Contains(msg, "permission denied"):
-		return "SELinux may block the bind mounts; relabel with chcon -Rt svirt_sandbox_file_t ~/.config/wtree"
 	default:
 		return "inspect: podman logs wtree-caddy"
 	}
@@ -50,12 +48,12 @@ func Reconcile(ctx context.Context, d Dependencies) (ProxyState, error) {
 	if err != nil {
 		return ProxyDown, err
 	}
-	if d.Platform == "darwin" {
+	if d.Platform == "darwin" || d.Platform == "linux" {
 		if d.Relay == nil || d.Relay.Probe == nil {
-			return ProxyDown, errors.New("macOS HTTPS relay is not configured; run `wtree proxy ensure`")
+			return ProxyDown, errors.New("HTTPS relay is not configured; run `wtree start`")
 		}
 		if err := d.Relay.Probe(ctx); err != nil {
-			return ProxyDown, fmt.Errorf("HTTPS relay unavailable; run `wtree proxy ensure`: %w", err)
+			return ProxyDown, fmt.Errorf("HTTPS relay unavailable; run `wtree start`: %w", err)
 		}
 		return ProxyServing, nil
 	}

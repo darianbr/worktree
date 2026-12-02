@@ -11,9 +11,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -136,7 +138,17 @@ func fixture(t *testing.T) (Dependencies, *testEngine, *Registry) {
 		t.Fatal(err)
 	}
 	e := &testEngine{paths: p}
-	return Dependencies{Paths: p, Registry: r, Git: testGit{root: "/work/tree", branch: "feat/JIRA-12345-feature"}, Engine: func(context.Context) (LifecycleEngine, error) { return e, nil }}, e, r
+	return Dependencies{
+		Paths: p, Registry: r, Git: testGit{root: "/work/tree", branch: "feat/JIRA-12345-feature"},
+		Engine:      func(context.Context) (LifecycleEngine, error) { return e, nil },
+		OriginProbe: func(context.Context, string) error { return nil },
+		Relay: &RelayManager{Probe: func(context.Context) error {
+			if e.state != ContainerRunning {
+				return errors.New("proxy down")
+			}
+			return nil
+		}},
+	}, e, r
 }
 func invoke(d Dependencies, args ...string) (int, string, string) {
 	var out, stderr bytes.Buffer
@@ -149,7 +161,7 @@ func TestRunHelpAndInvalidInput(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
 		code int
-	}{{[]string{"--help"}, 0}, {[]string{"wat"}, 1}, {[]string{"up", "--port", "0"}, 1}, {[]string{"up", "--port", "65536"}, 1}, {[]string{"up", "--port", "abc"}, 1}, {[]string{"up"}, 1}, {[]string{"up", "--port", "80", "extra"}, 1}} {
+	}{{[]string{"--help"}, 0}, {[]string{"wat"}, 1}, {[]string{"add", "0"}, 1}, {[]string{"add", "65536"}, 1}, {[]string{"add", "abc"}, 1}, {[]string{"add"}, 1}, {[]string{"add", "80", "slug", "extra"}, 1}} {
 		if code, _, _ := invoke(d, tc.args...); code != tc.code {
 			t.Errorf("%v: got %d", tc.args, code)
 		}
@@ -159,34 +171,49 @@ func TestRunHelpAndInvalidInput(t *testing.T) {
 	}
 }
 
+func TestRunRejectsLegacyCommands(t *testing.T) {
+	d, e, _ := fixture(t)
+	for _, args := range [][]string{{"up", "--port", "3000", "--slug", "old"}, {"down", "--slug", "old"}, {"machine", "start"}, {"machine", "stop"}, {"proxy", "ensure"}, {"proxy", "relay-helper"}, {"add", "--port", "3000"}, {"remove", "--slug", "old"}} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			var out, stderr bytes.Buffer
+			if code := Run(context.Background(), args, &out, &stderr, d); code == 0 {
+				t.Fatalf("legacy arguments accepted: %v", args)
+			}
+		})
+	}
+	if e.state != ContainerAbsent {
+		t.Fatal("legacy command started container")
+	}
+}
+
 func TestRunLifecycleAndDuplicate(t *testing.T) {
 	d, e, r := fixture(t)
-	if code, out, err := invoke(d, "up", "--port", "3000"); code != 0 || !strings.Contains(out, "https://jira-12345.wtree.dev") {
+	if code, out, err := invoke(d, "add", "3000"); code != 0 || !strings.Contains(out, "https://jira-12345.wtree.dev") {
 		t.Fatalf("up: %d %q %q", code, out, err)
 	}
 	old := e.active
-	if code, _, err := invoke(d, "up", "--port", "4000"); code == 0 || !strings.Contains(err, "use --slug") {
+	if code, _, err := invoke(d, "add", "4000"); code == 0 || !strings.Contains(err, "choose another slug") {
 		t.Fatalf("duplicate: %d %q", code, err)
 	}
 	if e.active != old {
 		t.Fatal("duplicate replaced active config")
 	}
-	if code, _, err := invoke(d, "up", "--port", "4000", "--slug", "Zebra"); code != 0 {
+	if code, _, err := invoke(d, "add", "4000", "Zebra"); code != 0 {
 		t.Fatalf("explicit: %s", err)
 	}
 	if code, out, err := invoke(d, "status"); code != 0 || strings.Index(out, "jira-12345") >= strings.Index(out, "zebra") {
 		t.Fatalf("status %d %q %q", code, out, err)
 	}
-	if code, _, err := invoke(d, "down"); code == 0 || !strings.Contains(err, "--slug") {
+	if code, _, err := invoke(d, "remove"); code == 0 || !strings.Contains(err, "slug") {
 		t.Fatalf("ambiguous down: %d %s", code, err)
 	}
-	if code, _, err := invoke(d, "down", "--slug", "zebra"); code != 0 {
+	if code, _, err := invoke(d, "remove", "zebra"); code != 0 {
 		t.Fatalf("down: %s", err)
 	}
-	if code, _, err := invoke(d, "down"); code != 0 {
+	if code, _, err := invoke(d, "remove"); code != 0 {
 		t.Fatalf("down current: %s", err)
 	}
-	if code, _, err := invoke(d, "down"); code != 0 {
+	if code, _, err := invoke(d, "remove"); code != 0 {
 		t.Fatalf("repeat down: %s", err)
 	}
 	if routes, err := r.List(context.Background()); err != nil || len(routes) != 0 {
@@ -196,14 +223,14 @@ func TestRunLifecycleAndDuplicate(t *testing.T) {
 
 func TestRunDuplicateHasHintEvenIfCertificateDisappears(t *testing.T) {
 	d, e, _ := fixture(t)
-	if code, _, err := invoke(d, "up", "--port", "3000"); code != 0 {
+	if code, _, err := invoke(d, "add", "3000"); code != 0 {
 		t.Fatal(err)
 	}
 	old := e.active
 	if err := os.Remove(d.Paths.Cert); err != nil {
 		t.Fatal(err)
 	}
-	if code, _, err := invoke(d, "up", "--port", "4000"); code == 0 || !strings.Contains(err, "use --slug") {
+	if code, _, err := invoke(d, "add", "4000"); code == 0 || !strings.Contains(err, "choose another slug") {
 		t.Fatalf("duplicate lost hint: %d %q", code, err)
 	}
 	if e.active != old {
@@ -214,10 +241,10 @@ func TestRunDuplicateHasHintEvenIfCertificateDisappears(t *testing.T) {
 func TestRunDetachedRequiresSlug(t *testing.T) {
 	d, _, _ := fixture(t)
 	d.Git = testGit{root: "/work/tree"}
-	if code, _, err := invoke(d, "up", "--port", "3000"); code == 0 || !strings.Contains(err, "--slug") {
+	if code, _, err := invoke(d, "add", "3000"); code == 0 || !strings.Contains(err, "slug") {
 		t.Fatalf("detached: %d %q", code, err)
 	}
-	if code, _, err := invoke(d, "up", "--port", "3000", "--slug", "detached"); code != 0 {
+	if code, _, err := invoke(d, "add", "3000", "detached"); code != 0 {
 		t.Fatalf("explicit: %s", err)
 	}
 }
@@ -238,12 +265,17 @@ func TestUpProvisionsInvalidCertificate(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d, e, r := fixture(t)
+			d.Paths.Cert = filepath.Join(d.Paths.Dir, "tls", "fullchain.pem")
+			d.Paths.Key = filepath.Join(d.Paths.Dir, "tls", "privkey.pem")
+			if err := os.MkdirAll(filepath.Dir(d.Paths.Cert), 0700); err != nil {
+				t.Fatal(err)
+			}
 			if tc.missing {
 				os.Remove(d.Paths.Key)
 			} else {
 				testCertificate(t, d.Paths, tc.names, tc.before, tc.after, tc.mismatch)
 			}
-			if code, _, err := invoke(d, "up", "--port", "3000"); code != 0 {
+			if code, _, err := invoke(d, "add", "3000"); code != 0 {
 				t.Fatalf("up should self-heal the certificate: %d %q", code, err)
 			}
 			if err := validateCertificate(d.Paths); err != nil {
@@ -261,7 +293,7 @@ func TestRunRollbackActivationFailures(t *testing.T) {
 	for _, failure := range []string{"validate", "reload", "start"} {
 		t.Run(failure, func(t *testing.T) {
 			d, e, r := fixture(t)
-			if code, _, err := invoke(d, "up", "--port", "3000", "--slug", "one"); code != 0 {
+			if code, _, err := invoke(d, "add", "3000", "one"); code != 0 {
 				t.Fatal(err)
 			}
 			original, err := os.ReadFile(d.Paths.Config)
@@ -273,7 +305,7 @@ func TestRunRollbackActivationFailures(t *testing.T) {
 				e.state = ContainerStopped
 			}
 			e.fail = failure
-			if code, _, err := invoke(d, "up", "--port", "4000", "--slug", "two"); code == 0 {
+			if code, _, err := invoke(d, "add", "4000", "two"); code == 0 {
 				t.Fatalf("%s unexpectedly succeeded: %s", failure, err)
 			}
 			config, err := os.ReadFile(d.Paths.Config)
@@ -293,7 +325,7 @@ func TestRunRollbackActivationFailures(t *testing.T) {
 
 func TestRunRollbackRegistryCommitFailure(t *testing.T) {
 	d, e, r := fixture(t)
-	if code, _, err := invoke(d, "up", "--port", "3000", "--slug", "one"); code != 0 {
+	if code, _, err := invoke(d, "add", "3000", "one"); code != 0 {
 		t.Fatal(err)
 	}
 	old, err := os.ReadFile(d.Paths.Config)
@@ -303,7 +335,7 @@ func TestRunRollbackRegistryCommitFailure(t *testing.T) {
 	active := e.active
 	originalPath := r.path
 	e.onReload = func() { r.path = d.Paths.Dir }
-	code, _, message := invoke(d, "up", "--port", "4000", "--slug", "two")
+	code, _, message := invoke(d, "add", "4000", "two")
 	r.path = originalPath
 	if code == 0 {
 		t.Fatalf("commit unexpectedly succeeded: %s", message)
@@ -323,7 +355,7 @@ func TestRunFirstStartFailureRestoresAbsence(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			d, e, r := fixture(t)
 			e.fail = failure
-			if code, _, err := invoke(d, "up", "--port", "3000"); code == 0 {
+			if code, _, err := invoke(d, "add", "3000"); code == 0 {
 				t.Fatalf("unexpected success: %s", err)
 			}
 			if _, err := os.Stat(d.Paths.Config); !errors.Is(err, os.ErrNotExist) {
@@ -341,7 +373,7 @@ func TestRunFirstStartFailureRestoresAbsence(t *testing.T) {
 
 func TestRunDownCommitFailureRestoresRoute(t *testing.T) {
 	d, e, r := fixture(t)
-	if code, _, err := invoke(d, "up", "--port", "3000", "--slug", "one"); code != 0 {
+	if code, _, err := invoke(d, "add", "3000", "one"); code != 0 {
 		t.Fatal(err)
 	}
 	old, err := os.ReadFile(d.Paths.Config)
@@ -353,7 +385,7 @@ func TestRunDownCommitFailureRestoresRoute(t *testing.T) {
 	// Last-route removal stops the proxy (not reloads), so hook Stop to corrupt
 	// the registry path and force a commit failure after activate succeeds.
 	e.stopHook = func() { r.path = d.Paths.Dir }
-	code, _, message := invoke(d, "down", "--slug", "one")
+	code, _, message := invoke(d, "remove", "one")
 	r.path = originalPath
 	if code == 0 {
 		t.Fatalf("commit unexpectedly succeeded: %s", message)
@@ -372,7 +404,7 @@ func TestRunReportsCompensationFailure(t *testing.T) {
 	d, e, _ := fixture(t)
 	e.fail = "start"
 	e.stopError = true
-	if code, _, err := invoke(d, "up", "--port", "3000"); code == 0 || !strings.Contains(err, "startup failed") || !strings.Contains(err, "compensation failed") || !strings.Contains(err, "cannot remove") {
+	if code, _, err := invoke(d, "add", "3000"); code == 0 || !strings.Contains(err, "startup failed") || !strings.Contains(err, "compensation failed") || !strings.Contains(err, "cannot remove") {
 		t.Fatalf("missing failure details: %d %q", code, err)
 	}
 }
@@ -402,7 +434,7 @@ func TestDownSucceedsEvenIfThresholdRestoreFails(t *testing.T) {
 	var sudoCalls [][]string
 	d.Sudo = func(args ...string) error { sudoCalls = append(sudoCalls, args); return errors.New("sudo unavailable") }
 	var out, errOut bytes.Buffer
-	code := Run(context.Background(), []string{"down", "--slug", "alpha"}, &out, &errOut, d)
+	code := Run(context.Background(), []string{"remove", "alpha"}, &out, &errOut, d)
 	if code != 0 {
 		t.Fatalf("down must succeed even if restore fails: %d %q", code, errOut.String())
 	}
@@ -418,10 +450,10 @@ func TestDownSucceedsEvenIfThresholdRestoreFails(t *testing.T) {
 func TestRunStatusAndMissingDownWithoutEngine(t *testing.T) {
 	d, _, _ := fixture(t)
 	d.Engine = nil
-	if code, _, err := invoke(d, "status"); code != 0 {
-		t.Fatalf("status: %s", err)
+	if code, out, err := invoke(d, "status"); code != 0 || out != "Proxy: down\nNo routes\n" {
+		t.Fatalf("status: code=%d out=%q err=%q", code, out, err)
 	}
-	if code, _, err := invoke(d, "down", "--slug", "missing"); code != 0 {
+	if code, _, err := invoke(d, "remove", "missing"); code != 0 {
 		t.Fatalf("down: %s", err)
 	}
 	if _, err := os.Stat(d.Paths.Registry); !errors.Is(err, os.ErrNotExist) {
@@ -435,7 +467,11 @@ func TestStatusReportsStaleWithHint(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := &recordingEngine{state: ContainerAbsent, startErr: errors.New("bind: address already in use")}
-	d.Engine = func(context.Context) (LifecycleEngine, error) { return e, nil }
+	d.Engine = func(context.Context) (LifecycleEngine, error) {
+		t.Fatal("status must not reconcile")
+		return e, nil
+	}
+	d.Relay.Probe = func(context.Context) error { return errors.New("proxy down") }
 	var out, errOut bytes.Buffer
 	code := Run(context.Background(), []string{"status"}, &out, &errOut, d)
 	if code != 1 {
@@ -444,17 +480,27 @@ func TestStatusReportsStaleWithHint(t *testing.T) {
 	if !strings.Contains(out.String(), "stale (proxy down)") {
 		t.Fatalf("missing stale marker: %s", out.String())
 	}
-	if !strings.Contains(out.String(), "sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443") {
-		t.Fatalf("missing port hint: %s", out.String())
+	if !strings.Contains(out.String(), "wtree start") {
+		t.Fatalf("missing start hint: %s", out.String())
+	}
+	if len(e.calls) != 0 {
+		t.Fatalf("status changed engine state: %v", e.calls)
 	}
 }
 
-func TestStatusServingExitsZero(t *testing.T) {
-	d, _, r := fixture(t)
-	if err := r.Register(Route{Slug: "alpha", Port: 8080, Worktree: "/work/alpha"}); err != nil {
+func TestStatusReportsUnreachableRoute(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
 		t.Fatal(err)
 	}
-	config, err := RenderCaddyfile([]Route{{Slug: "alpha", Port: 8080, Worktree: "/work/alpha"}})
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+
+	d, _, r := fixture(t)
+	if err := r.Register(Route{Slug: "alpha", Port: uint16(port), Worktree: "/work/alpha"}); err != nil {
+		t.Fatal(err)
+	}
+	config, err := RenderCaddyfile([]Route{{Slug: "alpha", Port: uint16(port), Worktree: "/work/alpha"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -463,6 +509,40 @@ func TestStatusServingExitsZero(t *testing.T) {
 	}
 	e := &recordingEngine{state: ContainerRunning}
 	d.Engine = func(context.Context) (LifecycleEngine, error) { return e, nil }
+	d.Relay.Probe = func(context.Context) error { return nil }
+	d.OriginProbe = probeRouteOrigin
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"status"}, &out, &errOut, d)
+	if code != 1 || !strings.Contains(out.String(), "stale (upstream down)") {
+		t.Fatalf("code=%d out=%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "127.0.0.1:"+strconv.Itoa(port)) || !strings.Contains(out.String(), "start the route server") {
+		t.Fatalf("missing unreachable-route hint: %s", out.String())
+	}
+}
+
+func TestStatusServingExitsZero(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+
+	d, _, r := fixture(t)
+	if err := r.Register(Route{Slug: "alpha", Port: uint16(port), Worktree: "/work/alpha"}); err != nil {
+		t.Fatal(err)
+	}
+	config, err := RenderCaddyfile([]Route{{Slug: "alpha", Port: uint16(port), Worktree: "/work/alpha"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(d.Paths.Config, config, 0600); err != nil {
+		t.Fatal(err)
+	}
+	e := &recordingEngine{state: ContainerRunning}
+	d.Engine = func(context.Context) (LifecycleEngine, error) { return e, nil }
+	d.Relay.Probe = func(context.Context) error { return nil }
 	var out, errOut bytes.Buffer
 	code := Run(context.Background(), []string{"status"}, &out, &errOut, d)
 	if code != 0 || !strings.Contains(out.String(), "serving") {
@@ -484,7 +564,7 @@ func TestDownReconcilesBeforeRemovingRoute(t *testing.T) {
 
 	reloaded := false
 	e.onReload = func() { reloaded = true }
-	code, _, errOut := invoke(d, "down", "--slug", "alpha")
+	code, _, errOut := invoke(d, "remove", "alpha")
 	if code != 0 {
 		t.Fatalf("down: %d %q", code, errOut)
 	}
@@ -513,7 +593,7 @@ func TestUpReconcilesBeforeAddingRoute(t *testing.T) {
 	reloaded := false
 	e.onReload = func() { reloaded = true }
 
-	code, _, errOut := invoke(d, "up", "--port", "3000", "--slug", "new")
+	code, _, errOut := invoke(d, "add", "3000", "new")
 	if code != 0 {
 		t.Fatalf("up: %d %q", code, errOut)
 	}
@@ -530,12 +610,12 @@ func TestProxyEnsureUsesRelayManager(t *testing.T) {
 	}}}
 	stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
 
-	code := Run(context.Background(), []string{"proxy", "ensure"}, stdout, stderr, d)
+	code := Run(context.Background(), []string{"start"}, stdout, stderr, d)
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr = %q", code, stderr.String())
 	}
 	if !called {
-		t.Fatal("proxy ensure did not call relay manager")
+		t.Fatal("start did not call relay manager")
 	}
 }
 
@@ -545,7 +625,7 @@ func TestProxyEnsureSurfacesRelayLaunchError(t *testing.T) {
 	}}}
 	stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
 
-	code := Run(context.Background(), []string{"proxy", "ensure"}, stdout, stderr, d)
+	code := Run(context.Background(), []string{"start"}, stdout, stderr, d)
 	if code != 1 || !strings.Contains(stderr.String(), "sudo: a password is required") {
 		t.Fatalf("exit=%d stderr=%q, want relay launch error", code, stderr.String())
 	}
@@ -579,8 +659,8 @@ func TestUpFailsWhenDarwinRelayUnavailable(t *testing.T) {
 		return nil, errors.New("container engine must not be used on macOS")
 	}
 
-	code, _, errOut := invoke(d, "up", "--port", "3000", "--slug", "mac-route")
-	if code != 1 || !strings.Contains(errOut, "wtree proxy ensure") {
+	code, _, errOut := invoke(d, "add", "3000", "mac-route")
+	if code != 1 || !strings.Contains(errOut, "wtree start") {
 		t.Fatalf("up exit=%d stderr=%q, want relay setup guidance", code, errOut)
 	}
 	routes, err := r.List(context.Background())
@@ -615,7 +695,7 @@ func TestDownRemovesDarwinRouteWhenRelayUnavailable(t *testing.T) {
 		return nil, errors.New("container engine must not be used on macOS")
 	}
 
-	code, _, errOut := invoke(d, "down", "--slug", "alpha")
+	code, _, errOut := invoke(d, "remove", "alpha")
 	if code != 0 {
 		t.Fatalf("down exit=%d stderr=%q", code, errOut)
 	}
@@ -649,7 +729,7 @@ func TestStatusReportsDarwinRelayUnavailable(t *testing.T) {
 	}
 
 	code, out, _ := invoke(d, "status")
-	if code != 1 || !strings.Contains(out, "stale (proxy down)") || !strings.Contains(out, "wtree proxy ensure") {
+	if code != 1 || !strings.Contains(out, "stale (proxy down)") || !strings.Contains(out, "wtree start") {
 		t.Fatalf("status exit=%d output=%q, want stale relay status and setup hint", code, out)
 	}
 	if !probeCalled {
@@ -662,38 +742,44 @@ func TestStatusReportsDarwinRelayUnavailable(t *testing.T) {
 
 func TestRelayHelperRejectsMissingArguments(t *testing.T) {
 	stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
-	code := Run(context.Background(), []string{"proxy", "relay-helper"}, stdout, stderr, Dependencies{})
+	code := Run(context.Background(), []string{"relay-helper"}, stdout, stderr, Dependencies{})
 	if code != 1 || !strings.Contains(stderr.String(), "relay helper requires") {
 		t.Fatalf("exit=%d stderr=%q, want relay helper argument error", code, stderr.String())
 	}
 }
 
 func TestMachineStartAndStopLinux(t *testing.T) {
-	d, e, r := fixture(t)
+	d, _, r := fixture(t)
 	d.Platform = "linux"
+	started, stopped := false, false
+	d.Relay = &RelayManager{
+		Ensure: func(context.Context) error { started = true; return nil },
+		Stop:   func(context.Context) error { stopped = true; return nil },
+	}
 
-	code, out, errOut := invoke(d, "machine", "start")
-	if code != 0 {
-		if code != 0 {
-			t.Fatalf("machine start with no routes: %d %q", code, errOut)
-		}
+	code, out, errOut := invoke(d, "start")
+	if code != 0 || !started {
+		t.Fatalf("machine start with no routes: %d %q", code, errOut)
 	}
 
 	route := Route{Slug: "alpha", Port: 8080, Worktree: "/work/alpha"}
 	if err := r.Register(route); err != nil {
 		t.Fatal(err)
 	}
-	code, out, errOut = invoke(d, "machine", "start")
-	if code != 0 || !strings.Contains(out, "Proxy machine started") {
+	code, out, errOut = invoke(d, "start")
+	if code != 0 || !strings.Contains(out, "HTTPS proxy ready") {
 		t.Fatalf("machine start with route: code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	code, out, errOut = invoke(d, "machine", "stop")
-	if code != 0 || !strings.Contains(out, "Proxy machine stopped") {
+	code, out, errOut = invoke(d, "stop")
+	if code != 0 || !strings.Contains(out, "HTTPS proxy stopped") {
 		t.Fatalf("machine stop: code=%d out=%q err=%q", code, out, errOut)
 	}
-	if e.state != ContainerStopped {
-		t.Fatalf("machine stop state=%v, want stopped", e.state)
+	if !stopped {
+		t.Fatal("relay stop was not called")
+	}
+	if routes, err := r.List(context.Background()); err != nil || len(routes) != 1 {
+		t.Fatalf("machine stop changed routes: %v %v", routes, err)
 	}
 }
 
@@ -704,15 +790,15 @@ func TestMachineStartDarwinUsesRelay(t *testing.T) {
 	d.Relay = &RelayManager{Ensure: func(context.Context) error {
 		called = true
 		return nil
-	}}
+	}, Stop: func(context.Context) error { return nil }}
 
-	code, out, errOut := invoke(d, "machine", "start")
-	if code != 0 || !strings.Contains(out, "HTTPS relay ready") || !called {
+	code, out, errOut := invoke(d, "start")
+	if code != 0 || !strings.Contains(out, "HTTPS proxy ready") || !called {
 		t.Fatalf("darwin machine start: code=%d out=%q err=%q relay=%t", code, out, errOut, called)
 	}
 
-	code, _, errOut = invoke(d, "machine", "stop")
-	if code == 0 || !strings.Contains(errOut, "relay stop is not supported") {
-		t.Fatalf("darwin machine stop: code=%d err=%q", code, errOut)
+	code, out, errOut = invoke(d, "stop")
+	if code != 0 || !strings.Contains(out, "HTTPS proxy stopped") {
+		t.Fatalf("darwin machine stop: code=%d out=%q err=%q", code, out, errOut)
 	}
 }

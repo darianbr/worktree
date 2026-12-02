@@ -6,15 +6,17 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
-const usage = "Usage: wtree up --port <1..65535> [--slug <slug>] | down [--slug <slug>] | status | machine start | machine stop | proxy ensure | version\n"
+const usage = "Usage: wtree add <port> [slug] | remove [slug] | start | stop | status | version\n"
 
 // Run executes one CLI invocation; status and help do not require a container engine.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps Dependencies) int {
@@ -28,107 +30,69 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps Depe
 		fmt.Fprint(stdout, usage)
 		return 0
 	}
-	if len(args) >= 2 && args[0] == "proxy" && args[1] == "relay-helper" {
-		if err := deps.RelayHelper(ctx, args[2:]); err != nil {
+	if args[0] == "relay-helper" {
+		if err := deps.RelayHelper(ctx, args[1:]); err != nil {
 			return fail(err)
 		}
 		return 0
 	}
-	if len(args) == 2 && args[0] == "proxy" && args[1] == "ensure" {
-		if deps.Relay == nil || deps.Relay.Ensure == nil {
+	if args[0] == "start" || args[0] == "stop" {
+		if len(args) != 1 {
+			return fail(fmt.Errorf("%s takes no arguments", args[0]))
+		}
+		if deps.Relay == nil {
 			return fail(errors.New("HTTPS relay is not configured"))
 		}
-		if err := deps.Relay.Ensure(ctx); err != nil {
-			return fail(err)
+		if args[0] == "start" {
+			if deps.Relay.Ensure == nil {
+				return fail(errors.New("HTTPS relay start is not configured"))
+			}
+			if err := deps.Relay.Ensure(ctx); err != nil {
+				return fail(err)
+			}
+			fmt.Fprintln(stdout, "HTTPS proxy ready")
+		} else {
+			if deps.Relay.Stop == nil {
+				return fail(errors.New("HTTPS relay stop is not configured"))
+			}
+			if err := deps.Relay.Stop(ctx); err != nil {
+				return fail(err)
+			}
+			fmt.Fprintln(stdout, "HTTPS proxy stopped")
 		}
-		fmt.Fprintln(stdout, "HTTPS relay ready")
 		return 0
 	}
-	if len(args) == 2 && args[0] == "machine" {
-		switch args[1] {
-		case "start":
-			if deps.Platform == "darwin" {
-				if deps.Relay == nil || deps.Relay.Ensure == nil {
-					return fail(errors.New("HTTPS relay is not configured"))
-				}
-				if err := deps.Relay.Ensure(ctx); err != nil {
-					return fail(err)
-				}
-				fmt.Fprintln(stdout, "HTTPS relay ready")
-				return 0
-			}
-			routes, err := deps.Registry.List(ctx)
-			if err != nil {
-				return fail(err)
-			}
-			if len(routes) == 0 {
-				fmt.Fprintln(stdout, "No active routes")
-				return 0
-			}
-			if _, err := Reconcile(ctx, deps); err != nil {
-				return fail(err)
-			}
-			fmt.Fprintln(stdout, "Proxy machine started")
-			return 0
-		case "stop":
-			if deps.Platform == "darwin" {
-				return fail(errors.New("macOS relay stop is not supported; remove routes to stop access"))
-			}
-			if deps.Engine == nil {
-				return fail(errors.New("container engine is not configured"))
-			}
-			engine, err := deps.Engine(ctx)
-			if err != nil {
-				return fail(err)
-			}
-			state, err := engine.State(ctx)
-			if err != nil {
-				return fail(err)
-			}
-			if state == ContainerRunning {
-				if err := engine.Stop(ctx); err != nil {
-					return fail(fmt.Errorf("stop Caddy: %w", err))
-				}
-			}
-			fmt.Fprintln(stdout, "Proxy machine stopped")
-			return 0
-		default:
-			return fail(errors.New("usage: machine start|stop"))
-		}
-	}
-	if args[0] == "proxy" {
-		fmt.Fprint(stderr, usage)
-		return fail(errors.New("usage: proxy ensure"))
-	}
-	if args[0] != "up" && args[0] != "down" && args[0] != "status" && args[0] != "machine" {
+	if args[0] != "add" && args[0] != "remove" && args[0] != "status" {
 		fmt.Fprint(stderr, usage)
 		return fail(fmt.Errorf("unknown command %q", args[0]))
 	}
-	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	flags.SetOutput(stderr)
-	slug := flags.String("slug", "", "route slug")
-	port := flags.String("port", "", "upstream port")
-	if err := flags.Parse(args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 1
+	if args[0] == "status" && len(args) != 1 {
+		return fail(errors.New("status takes no arguments"))
 	}
-	if flags.NArg() != 0 {
-		return fail(errors.New("unexpected positional arguments"))
+	if args[0] == "add" && (len(args) < 2 || len(args) > 3) {
+		return fail(errors.New("usage: add <port> [slug]"))
 	}
-	if args[0] == "status" && (*slug != "" || *port != "") {
-		return fail(errors.New("status takes no options"))
+	if args[0] == "remove" && len(args) > 2 {
+		return fail(errors.New("usage: remove [slug]"))
 	}
-	if args[0] == "down" && *port != "" {
-		return fail(errors.New("down does not accept --port"))
-	}
+	slug := ""
 	var p uint64
-	if args[0] == "up" {
+	if args[0] == "add" {
 		var err error
-		p, err = strconv.ParseUint(*port, 10, 16)
+		p, err = strconv.ParseUint(args[1], 10, 16)
 		if err != nil || p == 0 {
-			return fail(errors.New("--port must be a number from 1 to 65535"))
+			return fail(errors.New("port must be a number from 1 to 65535"))
+		}
+		if len(args) == 3 {
+			slug = args[2]
+			if slug == "" {
+				return fail(errors.New("slug cannot be empty"))
+			}
+		}
+	} else if args[0] == "remove" && len(args) == 2 {
+		slug = args[1]
+		if slug == "" {
+			return fail(errors.New("slug cannot be empty"))
 		}
 	}
 	if deps.Registry == nil {
@@ -139,26 +103,49 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps Depe
 		if err != nil {
 			return fail(err)
 		}
+		var proxyErr error
+		if deps.Relay == nil || deps.Relay.Probe == nil {
+			proxyErr = errors.New("HTTPS proxy is not configured")
+		} else {
+			proxyErr = deps.Relay.Probe(ctx)
+		}
+		if proxyErr == nil {
+			fmt.Fprintln(stdout, "Proxy: serving")
+		} else {
+			fmt.Fprintln(stdout, "Proxy: down")
+		}
 		if len(routes) == 0 {
-			// Nothing to serve; a read-only status must not require the engine.
+			fmt.Fprintln(stdout, "No routes")
 			return 0
 		}
-		state, reconcileErr := Reconcile(ctx, deps)
-		for _, r := range routes {
-			fmt.Fprintf(stdout, "https://%s.wtree.dev\t127.0.0.1:%d\t%s\t%s\n", r.Slug, r.Port, r.Worktree, stateLabel(state))
+		failed := proxyErr != nil
+		probe := deps.OriginProbe
+		if probe == nil {
+			probe = probeRouteOrigin
 		}
-		if state != ProxyServing {
-			hint := "inspect: podman logs wtree-caddy"
-			if reconcileErr != nil {
-				hint = StaleHint(reconcileErr)
+		for _, r := range routes {
+			address := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(r.Port)))
+			label := "serving"
+			if proxyErr != nil {
+				label = "stale (proxy down)"
+			} else if err := probe(ctx, address); err != nil {
+				label = "stale (upstream down)"
+				failed = true
 			}
-			fmt.Fprintf(stdout, "hint: %s\n", hint)
+			fmt.Fprintf(stdout, "https://%s.wtree.dev	%s	%s	%s\n", r.Slug, address, r.Worktree, label)
+		}
+		if failed {
+			if proxyErr != nil {
+				fmt.Fprintln(stdout, "hint: run: wtree start")
+			} else {
+				fmt.Fprintln(stdout, "hint: start the route server for each unavailable upstream")
+			}
 			return 1
 		}
 		return 0
 	}
 	var root, branch string
-	if args[0] == "up" || *slug == "" {
+	if args[0] == "add" || slug == "" {
 		if deps.Git == nil {
 			return fail(errors.New("Git is not configured"))
 		}
@@ -168,44 +155,60 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps Depe
 			return fail(err)
 		}
 	}
-	if args[0] == "up" {
+	if args[0] == "add" {
 		// Threshold management is a production concern; it is skipped when no
 		// SudoRunner is injected so unit tests never touch the real sysctl or sudo.
-		if runtime.GOOS == "linux" && deps.Sudo != nil {
+		if deps.Platform == "" && runtime.GOOS == "linux" && deps.Sudo != nil {
 			if err := EnsureThreshold443(deps.Paths, CurrentThreshold, deps.Sudo); err != nil {
 				return fail(err)
 			}
 		}
-		if _, err := Reconcile(ctx, deps); err != nil {
-			return fail(err)
-		}
-		resolved, err := ResolveSlug(*slug, branch)
+		resolved, err := ResolveSlug(slug, branch)
 		if err != nil {
 			return fail(err)
 		}
-		if err = addRoute(ctx, deps, Route{Slug: resolved, Port: uint16(p), Worktree: root}); err != nil {
+		route := Route{Slug: resolved, Port: uint16(p), Worktree: root}
+		if deps.Relay != nil && deps.Relay.WithReady != nil && (deps.Platform == "linux" || deps.Platform == "darwin") {
+			if err := deps.Relay.WithReady(ctx, func() error { return addRoute(ctx, deps, route) }); err != nil {
+				return fail(err)
+			}
+			fmt.Fprintf(stdout, "https://%s.wtree.dev\n", resolved)
+			return 0
+		}
+		if deps.Platform == "linux" || deps.Platform == "darwin" {
+			if deps.Relay != nil && deps.Relay.Ensure != nil {
+				if err := deps.Relay.Ensure(ctx); err != nil {
+					return fail(err)
+				}
+			} else if _, err := Reconcile(ctx, deps); err != nil {
+				return fail(err)
+			}
+		} else if _, err := Reconcile(ctx, deps); err != nil {
+			return fail(err)
+		}
+		if err = addRoute(ctx, deps, route); err != nil {
 			return fail(err)
 		}
 		fmt.Fprintf(stdout, "https://%s.wtree.dev\n", resolved)
 		return 0
 	}
-	if deps.Platform != "darwin" {
+	if deps.Platform != "darwin" && deps.Platform != "linux" {
 		if _, err := Reconcile(ctx, deps); err != nil {
 			return fail(err)
 		}
 	}
-	if *slug != "" {
+	if slug != "" {
 		var err error
-		*slug, err = ResolveSlug(*slug, "")
+		slug, err = ResolveSlug(slug, "")
 		if err != nil {
 			return fail(err)
 		}
 	}
-	removed, err := removeRoute(ctx, deps, *slug, root)
+	removed, err := removeRoute(ctx, deps, slug, root)
 	if err != nil {
 		return fail(err)
 	}
-	if removed && runtime.GOOS == "linux" && deps.Sudo != nil {
+	if removed && deps.Platform == "" && runtime.GOOS == "linux" && deps.Sudo != nil {
 		remaining, listErr := deps.Registry.List(ctx)
 		if listErr == nil && len(remaining) == 0 {
 			// Best-effort (spec D5): the route is already gone, so `down` reports
@@ -268,7 +271,7 @@ func DefaultDependencies() (Dependencies, error) {
 		return Dependencies{}, err
 	}
 	relayHelper := relayExecutable
-	relay := &RelayManager{Ensure: func(ctx context.Context) error {
+	launch := func(ctx context.Context, ticket string) error {
 		stdin := io.Reader(os.Stdin)
 		stdout := io.Writer(os.Stdout)
 		stderr := io.Writer(os.Stderr)
@@ -278,24 +281,22 @@ func DefaultDependencies() (Dependencies, error) {
 			return AuthorizeSudo(ctx, hasTTY, os.Getenv("SUDO_ASKPASS"), stdin, stdout, stderr, execSudoAuthorizationRunner{})
 		}, func() error {
 			config := []string{
-				"proxy", "relay-helper",
+				"relay-helper",
 				"--uid=" + strconv.Itoa(os.Getuid()),
 				"--gid=" + strconv.Itoa(os.Getgid()),
 				"--cert=" + p.Cert,
 				"--key=" + p.Key,
 				"--registry=" + p.Registry,
+				"--ticket=" + ticket,
 			}
 			return LaunchRelay(ctx, relayHelper, config, execRelayLaunchRunner{})
 		})
-	}}
-	relay.Probe = ProbeRelay
-	return Dependencies{Paths: p, Registry: r, Git: ExecGit{}, Sudo: prodSudo, Relay: relay, Platform: runtime.GOOS, Engine: func(ctx context.Context) (LifecycleEngine, error) {
-		e, err := SelectEngine(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return &e, nil
-	}}, nil
+	}
+	relay := newNativeRelayManager(p, "127.0.0.1:443", launch, os.Stderr)
+	return Dependencies{
+		Paths: p, Registry: r, Git: ExecGit{}, Relay: relay,
+		OriginProbe: probeRouteOrigin, Platform: runtime.GOOS,
+	}, nil
 }
 
 func (deps Dependencies) RelayHelper(ctx context.Context, args []string) error {
@@ -306,6 +307,7 @@ func (deps Dependencies) RelayHelper(ctx context.Context, args []string) error {
 	cert := flags.String("cert", "", "TLS certificate")
 	key := flags.String("key", "", "TLS private key")
 	registry := flags.String("registry", "", "route registry")
+	ticket := flags.String("ticket", "", "one-use relay startup ticket")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -314,8 +316,17 @@ func (deps Dependencies) RelayHelper(ctx context.Context, args []string) error {
 	}
 	uid, uidErr := strconv.Atoi(*uidText)
 	gid, gidErr := strconv.Atoi(*gidText)
-	if uidErr != nil || gidErr != nil || *cert == "" || *key == "" || *registry == "" {
-		return errors.New("relay helper requires uid, gid, cert, key, and registry")
+	if uidErr != nil || gidErr != nil || *cert == "" || *key == "" || *registry == "" || *ticket == "" {
+		return errors.New("relay helper requires uid, gid, cert, key, registry, and ticket")
 	}
-	return RunRelayServer(uid, gid, *cert, *key, *registry)
+	return RunGuardedRelayServer(uid, gid, *cert, *key, *registry, *ticket)
+}
+
+func probeRouteOrigin(ctx context.Context, address string) error {
+	dialer := net.Dialer{Timeout: 500 * time.Millisecond}
+	conn, err := dialer.DialContext(ctx, "tcp", address)
+	if err != nil {
+		return err
+	}
+	return conn.Close()
 }

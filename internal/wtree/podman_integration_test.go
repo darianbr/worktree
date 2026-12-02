@@ -413,7 +413,16 @@ func integrationSelfHealDeps(t *testing.T) (Dependencies, Engine, *isolatedPodma
 	upstream.Start()
 	t.Cleanup(upstream.Close)
 	upstreamPort := upstream.Listener.Addr().(*net.TCPAddr).Port
-	d := Dependencies{Paths: p, Registry: r, Git: testGit{root: "/work/selfheal", branch: "feat/integration"}, Stderr: io.Discard, Engine: func(context.Context) (LifecycleEngine, error) { return &e, nil }}
+	d := Dependencies{Paths: p, Registry: r, Git: testGit{root: "/work/selfheal", branch: "feat/integration"}, Stderr: io.Discard, Engine: func(context.Context) (LifecycleEngine, error) { return &e, nil }, Relay: &RelayManager{Probe: func(ctx context.Context) error {
+		state, err := e.State(ctx)
+		if err != nil {
+			return err
+		}
+		if state != ContainerRunning {
+			return errors.New("proxy down")
+		}
+		return nil
+	}}}
 	return d, e, runner, pool, upstreamPort
 }
 
@@ -439,15 +448,13 @@ func httpsGet(t *testing.T, ctx context.Context, pool *x509.CertPool, host, path
 	return string(body)
 }
 
-// TestSelfHealAfterContainerKill proves the core self-healing guarantee: after
-// the Caddy container is killed mid-session, the next `status` converges it back
-// to serving with zero user action.
-func TestSelfHealAfterContainerKill(t *testing.T) {
+// TestStatusAfterContainerKill verifies status reports the outage without restarting the container.
+func TestStatusAfterContainerKill(t *testing.T) {
 	d, e, runner, pool, upstreamPort := integrationSelfHealDeps(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	var out, errOut bytes.Buffer
-	if code := Run(ctx, []string{"up", "--port", strconv.Itoa(upstreamPort), "--slug", "selfheal"}, &out, &errOut, d); code != 0 {
+	if code := Run(ctx, []string{"add", strconv.Itoa(upstreamPort), "selfheal"}, &out, &errOut, d); code != 0 {
 		t.Fatalf("up: %d %q %q", code, out.String(), errOut.String())
 	}
 	state, err := e.State(ctx)
@@ -465,23 +472,20 @@ func TestSelfHealAfterContainerKill(t *testing.T) {
 	if err != nil || state != ContainerStopped {
 		t.Fatalf("container not stopped after kill: %v %v", state, err)
 	}
-	// The next status must self-heal to serving with no user action.
+	// Status must report the stopped proxy without changing container state.
 	out.Reset()
 	errOut.Reset()
-	if code := Run(ctx, []string{"status"}, &out, &errOut, d); code != 0 {
+	if code := Run(ctx, []string{"status"}, &out, &errOut, d); code != 1 {
 		t.Fatalf("status after kill: %d %q %q", code, out.String(), errOut.String())
 	}
-	if !strings.Contains(out.String(), "serving") {
-		t.Fatalf("status not serving after self-heal: %q", out.String())
+	if !strings.Contains(out.String(), "Proxy: down") || !strings.Contains(out.String(), "stale (proxy down)") || !strings.Contains(out.String(), "wtree start") {
+		t.Fatalf("status did not report stopped proxy: %q", out.String())
 	}
 	state, err = e.State(ctx)
-	if err != nil || state != ContainerRunning {
-		t.Fatalf("container not restarted by status: %v %v", state, err)
+	if err != nil || state != ContainerStopped {
+		t.Fatalf("status changed container state: %v %v", state, err)
 	}
-	if got := httpsGet(t, ctx, pool, "selfheal.wtree.dev", "/probe"); got != "upstream:/probe" {
-		t.Fatalf("unexpected upstream response after self-heal: %q", got)
-	}
-	t.Log("status self-healed the killed container back to serving")
+	t.Log("status reported the killed container without restarting it")
 }
 
 // TestDownStopsContainerAndCleansConfig proves that removing the last route stops
@@ -492,7 +496,7 @@ func TestDownStopsContainerAndCleansConfig(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	var out, errOut bytes.Buffer
-	if code := Run(ctx, []string{"up", "--port", strconv.Itoa(upstreamPort), "--slug", "downstop"}, &out, &errOut, d); code != 0 {
+	if code := Run(ctx, []string{"add", strconv.Itoa(upstreamPort), "downstop"}, &out, &errOut, d); code != 0 {
 		t.Fatalf("up: %d %q %q", code, out.String(), errOut.String())
 	}
 	state, err := e.State(ctx)
@@ -501,7 +505,7 @@ func TestDownStopsContainerAndCleansConfig(t *testing.T) {
 	}
 	out.Reset()
 	errOut.Reset()
-	if code := Run(ctx, []string{"down", "--slug", "downstop"}, &out, &errOut, d); code != 0 {
+	if code := Run(ctx, []string{"remove", "downstop"}, &out, &errOut, d); code != 0 {
 		t.Fatalf("down: %d %q %q", code, out.String(), errOut.String())
 	}
 	state, err = e.State(ctx)
