@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
@@ -13,18 +14,27 @@ import (
 var version = "dev"
 
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == "version" {
-		fmt.Println("wtree", version)
-		return
-	}
-	deps, err := wtree.DefaultDependencies()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "wtree:", err)
-		os.Exit(1)
-	}
 	ctx, stop := commandContext(os.Args[1:])
 	defer stop()
-	os.Exit(wtree.Run(ctx, os.Args[1:], os.Stdout, os.Stderr, deps))
+	os.Exit(runMain(ctx, os.Args[1:], os.Stdout, os.Stderr, func() (wtree.Dependencies, error) {
+		return wtree.DefaultDependenciesContext(ctx)
+	}))
+}
+
+func runMain(ctx context.Context, args []string, stdout, stderr io.Writer, load func() (wtree.Dependencies, error)) int {
+	if len(args) == 1 && args[0] == "version" {
+		fmt.Fprintln(stdout, "wtree", version)
+		return 0
+	}
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" || args[0] == "relay-helper" || args[0] == "migrate-config" {
+		return wtree.Run(ctx, args, stdout, stderr, wtree.Dependencies{})
+	}
+	deps, err := load()
+	if err != nil {
+		fmt.Fprintln(stderr, "wtree:", err)
+		return 1
+	}
+	return wtree.Run(ctx, args, stdout, stderr, deps)
 }
 
 func commandContext(args []string) (context.Context, context.CancelFunc) {

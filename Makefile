@@ -6,7 +6,7 @@ export WTREE_PORT WTREE_SLUG WTREE_BIN WTREE_LOCAL_BIN
 
 # This checkout exercises its own sources, not a published release binary.
 MF_DISPATCH_SETUP := wtree-build
-MF_DISPATCH_SETUP_PAIRS := wtree:install wtree:add wtree:remove wtree:start wtree:stop wtree:status
+MF_DISPATCH_SETUP_PAIRS := wtree:install wtree:add wtree:remove wtree:start wtree:stop wtree:status wtree:migrate-config
 
 .PHONY: wtree-build
 wtree-build:

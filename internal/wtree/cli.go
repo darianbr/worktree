@@ -16,7 +16,8 @@ import (
 	"time"
 )
 
-const usage = "Usage: wtree add <port> [slug] | remove [slug] | start | stop | status | version\n"
+const usage = "Usage: wtree add <port> [slug] | remove [slug] | start | stop | status | migrate-config | version\n" +
+	"Before migrate-config, stop all old wtree binaries and helpers; v0.2 helpers are unguarded. Keep old binaries stopped after migration.\n"
 
 // Run executes one CLI invocation; status and help do not require a container engine.
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps Dependencies) int {
@@ -34,6 +35,16 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps Depe
 		if err := deps.RelayHelper(ctx, args[1:]); err != nil {
 			return fail(err)
 		}
+		return 0
+	}
+	if args[0] == "migrate-config" {
+		if len(args) != 1 {
+			return fail(errors.New("migrate-config takes no arguments"))
+		}
+		if err := MigrateConfig(ctx); err != nil {
+			return fail(err)
+		}
+		fmt.Fprintln(stdout, "Configuration migrated; legacy files retained. Do not run old wtree binaries without reconciling changes.")
 		return 0
 	}
 	if args[0] == "start" || args[0] == "stop" {
@@ -252,6 +263,38 @@ func (ExecGit) Worktree(ctx context.Context) (string, string, error) {
 }
 
 func DefaultDependencies() (Dependencies, error) {
+	return defaultDependenciesWithContext(context.Background(), currentMigrationOptions())
+}
+
+func DefaultDependenciesContext(ctx context.Context) (Dependencies, error) {
+	return defaultDependenciesWithContext(ctx, currentMigrationOptions())
+}
+
+func defaultDependencies(options migrationOptions) (Dependencies, error) {
+	return defaultDependenciesWithRegistryOpenerContext(context.Background(), options, OpenRegistry)
+}
+
+func defaultDependenciesWithContext(ctx context.Context, options migrationOptions) (Dependencies, error) {
+	return defaultDependenciesWithRegistryOpenerContext(ctx, options, OpenRegistry)
+}
+
+// The lock covers both preflight and registry creation, so no migration can
+// publish between the check and OpenRegistry's directory creation.
+func defaultDependenciesWithRegistryOpener(options migrationOptions, openRegistry func(string) (*Registry, error)) (Dependencies, error) {
+	return defaultDependenciesWithRegistryOpenerContext(context.Background(), options, openRegistry)
+}
+
+func defaultDependenciesWithRegistryOpenerContext(ctx context.Context, options migrationOptions, openRegistry func(string) (*Registry, error)) (Dependencies, error) {
+	lockCtx, cancel := context.WithTimeout(ctx, LockTimeout())
+	defer cancel()
+	release, err := acquireConfigMigrationLock(lockCtx, options)
+	if err != nil {
+		return Dependencies{}, err
+	}
+	defer release()
+	if err := migrationPreflight(options); err != nil {
+		return Dependencies{}, err
+	}
 	p, err := ConfigPaths()
 	if err != nil {
 		return Dependencies{}, err
@@ -262,7 +305,7 @@ func DefaultDependencies() (Dependencies, error) {
 			return Dependencies{}, err
 		}
 	}
-	r, err := OpenRegistry(p.Registry)
+	r, err := openRegistry(p.Registry)
 	if err != nil {
 		return Dependencies{}, err
 	}

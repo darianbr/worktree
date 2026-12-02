@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -8,7 +9,29 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/darianbr/worktree/internal/wtree"
 )
+
+func TestDependencyFreeCommands(t *testing.T) {
+	for _, args := range [][]string{{"version"}, {"--help"}, {"help"}, {"relay-helper"}, {"migrate-config", "extra"}} {
+		t.Run(args[0], func(t *testing.T) {
+			var out, stderr bytes.Buffer
+			called := false
+			load := func() (wtree.Dependencies, error) {
+				called = true
+				return wtree.Dependencies{}, errors.New("must not initialize")
+			}
+			_ = runMain(context.Background(), args, &out, &stderr, load)
+			if called {
+				t.Fatal("initialized dependencies")
+			}
+			if args[0] == "relay-helper" && !bytes.Contains(stderr.Bytes(), []byte("requires uid")) {
+				t.Fatalf("helper not dispatched: %s", stderr.String())
+			}
+		})
+	}
+}
 
 func TestCommandSignalHandling(t *testing.T) {
 	mode := os.Getenv("WTREE_TEST_SIGNAL_MODE")
