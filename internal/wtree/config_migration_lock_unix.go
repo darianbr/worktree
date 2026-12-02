@@ -71,6 +71,9 @@ func acquireConfigMigrationLock(ctx context.Context, o migrationOptions) (func()
 	if err := validateMigrationLockStat(&st); err != nil {
 		return nil, err
 	}
+	if err := migrationNoACLIfDarwin(fd); err != nil {
+		return nil, fmt.Errorf("migration lock ACL safety: %w", err)
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -139,6 +142,9 @@ func openSafeMigrationHome(path string) (int, string, error) {
 		var root unix.Stat_t
 		if err = unix.Fstat(fd, &root); err == nil {
 			err = validateMigrationDirectory(&root, "/")
+			if err == nil {
+				err = migrationNoACLIfDarwin(fd)
+			}
 		}
 		if err != nil {
 			unix.Close(fd)
@@ -188,6 +194,9 @@ func openSafeMigrationHome(path string) (int, string, error) {
 			current = filepath.Join(current, component)
 			if e = unix.Fstat(fd, &st); e == nil {
 				e = validateMigrationDirectory(&st, current)
+				if e == nil {
+					e = migrationNoACLIfDarwin(fd)
+				}
 			}
 			if e != nil {
 				unix.Close(fd)

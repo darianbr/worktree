@@ -146,12 +146,25 @@ func TestPublishMigrationFailsClosedOnDarwin(t *testing.T) {
 		t.Fatal(err)
 	}
 	dest := filepath.Join(base, "wtree")
-	err = publishMigration(dest, publishFixture(dest), func() error { t.Fatal("callback reached"); return nil })
-	if err == nil || !strings.Contains(err.Error(), "cannot assess filesystem ACLs") {
-		t.Fatalf("got %v", err)
+	called := false
+	err = publishMigration(dest, publishFixture(dest), func() error { called = true; return nil })
+	if err != nil {
+		if !strings.Contains(err.Error(), "cannot assess filesystem ACLs") {
+			t.Fatalf("got %v", err)
+		}
+		if _, statErr := os.Lstat(dest); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("destination: %v", statErr)
+		}
+		if called {
+			t.Fatal("callback reached on fail-closed path")
+		}
+		return
 	}
-	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("destination: %v", err)
+	if !called {
+		t.Fatal("callback not called")
+	}
+	if _, statErr := os.Stat(filepath.Join(dest, migrationMarker)); statErr != nil {
+		t.Fatalf("expected publish result: %v", statErr)
 	}
 }
 

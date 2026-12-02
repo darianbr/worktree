@@ -134,6 +134,10 @@ func readRegularAt(dir int, name string) ([]byte, uint32, error) {
 	if err != nil {
 		return nil, 0, err
 	}
+	if err = migrationNoACLIfDarwin(fd); err != nil {
+		unix.Close(fd)
+		return nil, 0, err
+	}
 	f := os.NewFile(uintptr(fd), name)
 	defer f.Close()
 	st, err := f.Stat()
@@ -361,9 +365,6 @@ func migrateConfig(ctx context.Context, o migrationOptions) error {
 	}
 	if o.goos != "darwin" {
 		return errors.New("migrate-config is only available on macOS")
-	}
-	if runtime.GOOS == "darwin" {
-		return errors.New("migrate-config is unavailable: macOS ACL safety checks require implementation and runtime verification")
 	}
 	lockCtx, cancel := context.WithTimeout(ctx, LockTimeout())
 	defer cancel()

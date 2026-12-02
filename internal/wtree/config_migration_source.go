@@ -25,6 +25,10 @@ func lockLegacyMigrationSource(ctx context.Context, path string) (*legacyMigrati
 		return nil, fmt.Errorf("open legacy config: %w", err)
 	}
 	s := &legacyMigrationSource{path: path, root: root}
+	if err := migrationNoACLIfDarwin(root); err != nil {
+		s.close()
+		return nil, fmt.Errorf("legacy config ACL safety: %w", err)
+	}
 	for _, name := range legacyMigrationLockNames {
 		if err := ctx.Err(); err != nil {
 			s.close()
@@ -40,6 +44,11 @@ func lockLegacyMigrationSource(ctx context.Context, path string) (*legacyMigrati
 			unix.Close(fd)
 			s.close()
 			return nil, fmt.Errorf("legacy lock %s is not a regular file", name)
+		}
+		if err := migrationNoACLIfDarwin(fd); err != nil {
+			unix.Close(fd)
+			s.close()
+			return nil, fmt.Errorf("legacy lock %s ACL safety: %w", name, err)
 		}
 		if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
 			unix.Close(fd)
