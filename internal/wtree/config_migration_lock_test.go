@@ -99,6 +99,23 @@ func TestMigrationLockCoversRegistryOpen(t *testing.T) {
 	release()
 }
 
+func TestMigrationLockBootstrapRespectsCallerContext(t *testing.T) {
+	home := t.TempDir()
+	o := migrationOptions{goos: "darwin", home: home}
+	release, err := acquireConfigMigrationLock(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	_, err = defaultDependenciesWithContext(ctx, o)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("bootstrap cancellation: %v", err)
+	}
+}
+
 func TestMigrationLockWaitReplacementAndCancel(t *testing.T) {
 	home := t.TempDir()
 	o := migrationOptions{goos: "darwin", home: home}

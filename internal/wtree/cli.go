@@ -263,17 +263,29 @@ func (ExecGit) Worktree(ctx context.Context) (string, string, error) {
 }
 
 func DefaultDependencies() (Dependencies, error) {
-	return defaultDependencies(currentMigrationOptions())
+	return defaultDependenciesWithContext(context.Background(), currentMigrationOptions())
+}
+
+func DefaultDependenciesContext(ctx context.Context) (Dependencies, error) {
+	return defaultDependenciesWithContext(ctx, currentMigrationOptions())
 }
 
 func defaultDependencies(options migrationOptions) (Dependencies, error) {
-	return defaultDependenciesWithRegistryOpener(options, OpenRegistry)
+	return defaultDependenciesWithRegistryOpenerContext(context.Background(), options, OpenRegistry)
+}
+
+func defaultDependenciesWithContext(ctx context.Context, options migrationOptions) (Dependencies, error) {
+	return defaultDependenciesWithRegistryOpenerContext(ctx, options, OpenRegistry)
 }
 
 // The lock covers both preflight and registry creation, so no migration can
 // publish between the check and OpenRegistry's directory creation.
 func defaultDependenciesWithRegistryOpener(options migrationOptions, openRegistry func(string) (*Registry, error)) (Dependencies, error) {
-	lockCtx, cancel := context.WithTimeout(context.Background(), LockTimeout())
+	return defaultDependenciesWithRegistryOpenerContext(context.Background(), options, openRegistry)
+}
+
+func defaultDependenciesWithRegistryOpenerContext(ctx context.Context, options migrationOptions, openRegistry func(string) (*Registry, error)) (Dependencies, error) {
+	lockCtx, cancel := context.WithTimeout(ctx, LockTimeout())
 	defer cancel()
 	release, err := acquireConfigMigrationLock(lockCtx, options)
 	if err != nil {

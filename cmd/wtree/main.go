@@ -16,7 +16,9 @@ var version = "dev"
 func main() {
 	ctx, stop := commandContext(os.Args[1:])
 	defer stop()
-	os.Exit(runMain(ctx, os.Args[1:], os.Stdout, os.Stderr, wtree.DefaultDependencies))
+	os.Exit(runMain(ctx, os.Args[1:], os.Stdout, os.Stderr, func() (wtree.Dependencies, error) {
+		return wtree.DefaultDependenciesContext(ctx)
+	}))
 }
 
 func runMain(ctx context.Context, args []string, stdout, stderr io.Writer, load func() (wtree.Dependencies, error)) int {
