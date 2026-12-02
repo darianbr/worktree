@@ -24,7 +24,7 @@ func ResolveSlug(explicit, branch string) (string, error) {
 		}
 	}
 	if len(slug) == 0 || len(slug) > 63 || !validLabel.MatchString(slug) {
-		return "", fmt.Errorf("invalid slug %q: use --slug with a DNS label", slug)
+		return "", fmt.Errorf("invalid slug %q: provide a DNS label", slug)
 	}
 	return slug, nil
 }

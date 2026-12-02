@@ -37,14 +37,15 @@ type LifecycleEngine interface {
 }
 
 type Dependencies struct {
-	Paths    Paths
-	Registry *Registry
-	Git      Git
-	Engine   func(context.Context) (LifecycleEngine, error)
-	Stderr   io.Writer
-	Sudo     SudoRunner
-	Relay    *RelayManager
-	Platform string
+	Paths       Paths
+	Registry    *Registry
+	Git         Git
+	Engine      func(context.Context) (LifecycleEngine, error)
+	Stderr      io.Writer
+	Sudo        SudoRunner
+	Relay       *RelayManager
+	OriginProbe func(context.Context, string) error
+	Platform    string
 }
 
 func validateCertificate(p Paths) error {
@@ -100,10 +101,10 @@ func atomicConfig(path string, data []byte) error {
 	return os.Rename(f.Name(), path)
 }
 
-// activate applies routes while the registry lock is held. On macOS, the relay
-// reads the committed registry directly and does not need container activation.
+// activate applies routes while the registry lock is held. The native relay
+// reads the committed registry directly and does not need activation.
 func activate(ctx context.Context, d Dependencies, routes []Route) (func() error, error) {
-	if d.Platform == "darwin" {
+	if d.Platform == "darwin" || d.Platform == "linux" {
 		return func() error { return nil }, nil
 	}
 	if d.Engine == nil {
@@ -264,7 +265,7 @@ func addRoute(ctx context.Context, d Dependencies, route Route) error {
 	return d.Registry.transaction(ctx, func(routes []Route) ([]Route, func() error, error) {
 		for _, r := range routes {
 			if r.Slug == route.Slug {
-				return nil, nil, fmt.Errorf("slug %q is already active; use --slug <value>", route.Slug)
+				return nil, nil, fmt.Errorf("slug %q is already active; choose another slug or run wtree remove %s", route.Slug, route.Slug)
 			}
 		}
 		if _, err := ProvisionTLS(d.Paths, d.Stderr); err != nil {
@@ -286,7 +287,7 @@ func removeRoute(ctx context.Context, d Dependencies, slug, root string) (bool, 
 		for i, r := range routes {
 			if (slug != "" && r.Slug == slug) || (slug == "" && r.Worktree == root) {
 				if index != -1 {
-					return nil, nil, errors.New("multiple routes belong to this worktree; select one with --slug <value>")
+					return nil, nil, errors.New("multiple routes belong to this worktree; use wtree remove <slug>")
 				}
 				index = i
 			}

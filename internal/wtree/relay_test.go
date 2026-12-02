@@ -204,10 +204,10 @@ func TestRelayHelperDoesNotServeAfterDropFailure(t *testing.T) {
 
 func TestRelayLaunchUsesSudoBackgroundMode(t *testing.T) {
 	launcher := &recordingRelayLauncher{}
-	if err := LaunchRelay(context.Background(), "/usr/local/bin/wtree", []string{"proxy", "relay-helper"}, launcher); err != nil {
+	if err := LaunchRelay(context.Background(), "/usr/local/bin/wtree", []string{"relay-helper"}, launcher); err != nil {
 		t.Fatalf("LaunchRelay: %v", err)
 	}
-	if got := strings.Join(launcher.args, " "); got != "sudo -n -b /usr/local/bin/wtree proxy relay-helper" {
+	if got := strings.Join(launcher.args, " "); got != "sudo -n -b /usr/local/bin/wtree relay-helper" {
 		t.Fatalf("launch args = %q", got)
 	}
 }

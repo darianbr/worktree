@@ -1,165 +1,169 @@
 # wtree
 
-`wtree` maps Git worktree names to HTTPS URLs such as
-`https://jira-12345.wtree.dev`, proxying to a development server on the same
-host. The intended DNS record for `*.wtree.dev` resolves to `127.0.0.1`.
-Windows is not supported in v1.
+`wtree` maps Git worktree names to local HTTPS URLs such as
+`https://jira-12345.wtree.dev`, forwarding each request to a development
+server on the same host. The intended DNS record for `*.wtree.dev` resolves to
+`127.0.0.1`; configure equivalent local resolution if needed. Windows is not
+supported in v1.
 
-## Runtime requirements
+Existing release binaries may still use the older Linux Caddy/container
+implementation. Build this checkout or use a release containing the native
+relay changes before relying on these instructions.
 
-Production and end-user installations require no Go toolchain. Install a
-platform release binary, or use the Make module, which lazily provisions the
-matching versioned binary into `.makefiles/tools/`. Go 1.26+ is required only
-when building this repository from source or running its source-development
-commands.
+## Requirements and relay
 
-## Platform and validation status
+The CLI and release builds target Linux and macOS on amd64 and arm64. An
+end-user installation needs a matching release binary, not a Go toolchain.
+Building from source requires Go 1.26 or newer. The Make module can lazily
+provision a versioned binary into `.makefiles/tools/`.
 
-The CLI and release builds target Linux and macOS on amd64 and arm64. On Linux,
-wtree uses Docker or Podman with host networking. It configures Caddy to bind
-`127.0.0.1:443`, proxies to `127.0.0.1:<port>`, and disables automatic HTTP
-redirects on port 80. A Linux rootless Podman smoke test exercised port 443,
-a publicly trusted wildcard certificate and two simultaneous Git worktree
-routes, including route removal. The separate Podman integration test below
-uses a self-signed certificate and high ports.
+The runtime uses one shared native HTTPS relay for the user's routes
+on both Linux and macOS. It listens only on `127.0.0.1:443` and forwards to
+loopback development servers. It requires no Caddy, Docker, Podman, container
+image, or host-wide sysctl change. Port 443 must be available.
 
-On macOS, worktree routes use the native HTTPS relay and route registry; Docker
-and Podman networking are not part of this path. Run `wtree proxy ensure` as
-the normal user before starting routes. It uses interactive `sudo -v` in a
-terminal or `SUDO_ASKPASS` with `sudo -A -v` in a non-interactive session, then
-starts a detached helper with `sudo -n`. The helper binds only
-`127.0.0.1:443` before dropping to the invoking UID/GID. Do not run
-`sudo go run`: that starts the whole CLI as root and defeats the intended
-privilege drop. Launch failures are reported directly rather than as
-readiness timeouts.
+`wtree add` starts or checks the relay automatically; `wtree start` also starts
+or checks it. Run them as the normal user. The
+relay uses sudo authorization for the
+privileged port-443 bind; the helper drops to the invoking user's UID/GID
+before serving requests. Do not run the whole CLI or `go run` with sudo. The
+relay is shared and persists after the last route is removed, until
+`wtree stop` or the process or host stops. Starting it again makes the
+persisted routes available again.
 
-A macOS smoke test on 2026-11-30 verified the native route end to end: the
-helper ran as the invoking user, `lsof` showed only `127.0.0.1:443`, a route to
-a loopback test server returned HTTP 200 with TLS verification enabled, and
-removing the route returned the expected 404. Connecting to the Mac's LAN
-address on port 443 was refused. A connection attempt from a second LAN device
-has not been performed. Linux continues to use Docker or Podman with host
-networking; a separate Linux rootless Podman Make smoke test used a locally
-built binary and a React/Vite app, served it over trusted HTTPS, and verified
-route removal on Ctrl-C. It did not test the canonical remote fetch or release download.
+### Validation status
 
-## Certificate provisioning
+A historical macOS smoke test on 2026-11-30 exercised the earlier native relay:
+it checked a loopback-only listener, a successful TLS-verified request, route
+removal, and refusal on the Mac's LAN address. It did not test a connection
+from a second LAN device. This is not validation of the new cross-platform
+refactor. Automated integration tests exercise the new relay on high loopback
+ports with TLS, multiple routes and WebSocket upgrades. A privileged port-443
+smoke test on Linux verified two TLS routes, unknown-host 404s, the relay's
+unprivileged identity, and shutdown. Port-443 testing on macOS remains outstanding.
 
-Obtain a currently valid, publicly trusted `*.wtree.dev` wildcard full chain
-and matching private key through the existing approved distribution channel.
-Provision them before the first `up`; wtree and the Make module do not obtain
-or distribute them. The defaults are under the user's configuration directory:
+## Local TLS
 
-| Platform | Certificate | Private key |
-|----------|-------------|-------------|
-| Linux | `${XDG_CONFIG_HOME:-$HOME/.config}/wtree/tls/fullchain.pem` | `${XDG_CONFIG_HOME:-$HOME/.config}/wtree/tls/privkey.pem` |
-| macOS | `$HOME/Library/Application Support/wtree/tls/fullchain.pem` | `$HOME/Library/Application Support/wtree/tls/privkey.pem` |
+The runtime provisions a local CA and a wildcard certificate for
+`*.wtree.dev` when needed, without an external certificate distribution
+channel. An existing valid certificate and key can be used instead. The default
+files are under the user's configuration directory:
 
-`WTREE_CONFIG_DIR` overrides the `wtree` directory, including the default
-`tls/` paths, registry and generated Caddyfile. `WTREE_CERT_FILE` and
-`WTREE_KEY_FILE` independently override the TLS file paths. Use readable files
-with restrictive private-key permissions and keep both files out of Git,
-release archives and images. They are mounted read-only. `up` checks the
-matching key pair, current validity and wildcard DNS name; it does **not**
-verify the certificate chain against browser trust roots. Use a valid full
-chain trusted by the intended clients.
+| Platform | Configuration directory |
+|----------|-------------------------|
+| Linux | `${XDG_CONFIG_HOME:-$HOME/.config}/wtree` |
+| macOS | `$HOME/Library/Application Support/wtree` |
 
-Renewal happens outside wtree: the designated trusted renewal process obtains
-the certificate using Let's Encrypt DNS-01 and alone holds the restricted
-Porkbun credentials. Developers need neither Porkbun credentials nor DNS API
-access. Redistribute renewed files through the approved channel; wtree does not
-renew or automatically reload them. Individual file bind mounts may retain old
-inodes if files are replaced, so arrange a controlled container recreation and
-verify the served certificate after renewal. Rotate and redistribute the
-shared key if compromised.
+The certificate and key default to `tls/fullchain.pem` and `tls/privkey.pem`
+under that directory. The local CA certificate and private key are
+`tls/ca.pem` and `tls/ca.key`. `WTREE_CONFIG_DIR` overrides the configuration
+directory, including the route registry and default TLS paths;
+`WTREE_CERT_FILE` and `WTREE_KEY_FILE` independently override the leaf
+certificate and key paths. Use the same configuration and TLS paths for all
+commands sharing a relay. Explicitly configured TLS files must already contain a
+valid pair; wtree will not generate or overwrite them if they are invalid or
+missing. The configuration directory must be private (mode
+0700); if its Unix control socket path is too long, choose a shorter private
+directory with `WTREE_CONFIG_DIR`.
 
-## Container setup
+When a local CA is created, wtree prints a trust hint. **Creating the CA does
+not itself make it trusted.** Install `tls/ca.pem` in the appropriate system
+and/or browser trust store using your platform's procedures; Linux trust-store
+commands vary by distribution, and some browsers use a separate store. Verify
+TLS with the intended client. Only trust a CA you control: protect `ca.key` and
+`privkey.pem`, keep them out of Git and release artifacts, and never distribute
+the CA private key. An externally supplied certificate must also be trusted by
+the intended clients; validating a certificate/key pair is not the same as
+verifying client trust.
 
-Install and start a usable Linux Docker or Podman engine; the Caddy image is
-`docker.io/library/caddy:2.11.9`. On Linux, wtree reuses an existing compatible
-`wtree-caddy` container if found; otherwise it prefers Podman, then Docker.
-Set `WTREE_CONTAINER_ENGINE` to the
-desired executable to override selection. If both engines have a `wtree-caddy`
-container, choose an engine and resolve the duplicate deliberately. Existing
-containers must have compatible read-only config and TLS mounts; use the same
-paths for all invocations or stop the routes and deliberately replace the
-container.
-
-Port 443 must be free and the engine must be allowed to bind it. For rootless
-Podman on Linux, when the current host policy prevents binding port 443, an
-administrator can apply this one-time privileged setting:
-
-```sh
-sudo sysctl -w net.ipv4.ip_unprivileged_port_start=443
-```
-
-This changes the host-wide threshold, allowing unprivileged processes to bind
-ports 443 and above; assess the security impact first. The command applies
-until reboot; an administrator must configure persistence using the host's
-normal sysctl policy if required. It is not run by wtree or `make start`.
-Docker or other host configurations may have different low-port requirements.
+After replacing or rotating TLS files, restart the relay with
+`wtree stop` followed by `wtree start` and verify the served
+certificate. Do not assume a running relay reloads changed files automatically.
+Stopping the relay does not remove the persisted route registry.
 
 ## Route lifecycle
 
-With `wtree` on `PATH`, run the CLI from the Git worktree containing the
-development server. Start the server separately and bind it to `127.0.0.1`;
-wtree neither starts nor supervises it. For example:
+Start the development server separately and bind it to `127.0.0.1`; wtree
+neither starts nor supervises it. From the Git worktree containing the server,
+run:
 
 ```sh
-wtree up --port 3000
+wtree add 3000
 wtree status
-wtree down
+wtree remove
 ```
 
-`up` prints the URL and requires a port from 1 to 65535; it does not check that
+`add` prints the URL and requires a port from 1 to 65535; it does not check that
 the upstream is listening. A ticket in the branch name takes precedence, so
 `feat/JIRA-12345-this-is-a-new-feature` becomes `jira-12345`. Otherwise the
-branch is normalized and truncated to a DNS label. Use `--slug my-branch` to
+branch is normalized and truncated to a DNS label. Use `wtree add 3000 my-branch` to
 override it, including on detached HEAD. Explicit slugs are lowercased and must
-be valid DNS labels of at most 63 characters. Every active slug is unique:
-even a repeated `up` from the same worktree fails without replacing the route.
-Run `down` first, or select another slug with `--slug`.
+be valid DNS labels of at most 63 characters. Each active slug is unique, even
+for repeated `add` calls from the same worktree; run `remove` first or choose
+another slug.
 
-`status` with no routes exits without touching a proxy. With active routes,
-Linux reconciles Caddy and macOS probes the native relay; a stale macOS relay
-hint points to `wtree proxy ensure`. `down` removes the current worktree's
-route; if it owns several routes, specify `down --slug my-branch`. An absent
-route is safe to remove again, and macOS route cleanup works even if the relay
-is stopped. If the server exits separately, the route remains until `down` and
-requests can fail with an upstream error. Removing the last route does not
-stop the persistent Linux Caddy container. On macOS, the relay remains running
-after the last route; `wtree` currently has no relay-stop command. There is no
-wtree authentication or browser-origin filtering; applications remain
-responsible for their own protections.
+`status` does not change routes or start the proxy: it reports the proxy first,
+then each registered route and its upstream TCP health. It may create the
+configuration directory and registry lock file if absent. It returns nonzero if routes exist but the proxy
+or any upstream is unavailable. An empty registry returns zero even if the
+proxy is down.
+
+`remove` removes the current worktree's route; if it owns several routes, use
+`wtree remove my-branch`. An absent route is safe to remove again, and route
+cleanup works while the relay is stopped. If the server exits separately, the
+route remains until `remove` and requests can fail with an upstream error.
+Stopping the relay leaves routes registered; start it again to serve them.
+Removing the last route does not stop the relay. There is no wtree
+authentication or browser-origin filtering; applications remain responsible for
+their own protections.
+
+## Migration from the Linux Caddy container
+
+Migration is manual; the native relay does not automatically stop or migrate
+an old `wtree-caddy` container. Before switching, preserve the existing route
+registry and TLS files, including private keys, in their configuration location
+and make secure backups. Check the existing engine and container ownership
+before taking action: another user's or project's container may use the same
+name. For example, inspect `wtree-caddy` using the Docker or Podman context
+that created it, check its labels, mounts and owner, and check both engines if
+necessary. Do not remove its data, registry, or TLS files.
+
+Once you have confirmed it is your old wtree container, stop it manually with
+the existing engine, for example `podman stop wtree-caddy` or
+`docker stop wtree-caddy`, as appropriate. Do not blindly stop both. Confirm
+that `127.0.0.1:443` is free, start the native relay, then check the routes and
+TLS with the intended client. If the old certificate is expired or invalid,
+review and back up the TLS files before starting: local provisioning may issue
+new certificate material. Do not assume an automatic migration or reload.
+
+Older versions may have changed the host-wide Linux unprivileged-port threshold
+and left a `port-threshold` marker in the configuration directory. The native
+relay does not modify or restore that setting automatically. If this applies,
+check the marker's recorded original value and the current host policy, then
+consult your administrator before changing the sysctl or removing the marker.
 
 ## Developer-only sections
 
-The following sections are intended for developers working on `wtree` itself,
-and not for general users of `wtree`.
+### Local build and checks
 
-### Local build
-
-With Go 1.26 or newer, build the CLI with `go build -o wtree ./cmd/wtree`.
-Run the checks with `go test ./...` and `go vet ./...`.
-
-### Manual testing
-
-To build the CLI for development, with Go 1.26 or newer, run these commands:
+With Go 1.26 or newer:
 
 ```sh
 git clone https://github.com/darianbr/worktree
 cd worktree
 go build -o wtree ./cmd/wtree
+go test ./...
+go vet ./...
 ```
 
-This fetches the latest source and builds the `wtree` binary. To build for a
-specific version, check out the corresponding tag or commit first.
+To build a specific version, check out the corresponding tag or commit first.
+These checks do not substitute for an end-to-end port-443 and TLS smoke test on
+each target platform.
 
 ### Manual test upstreams
 
-The repository includes a small loopback-only HTTP server for exercising
-multiple routes. Start each instance in a separate terminal, choosing a
-different port and name:
+The repository includes a loopback-only HTTP server for exercising multiple
+routes. Start instances in separate terminals:
 
 ```sh
 go run ./cmd/wtree-test-server --port 3001 --name first
@@ -167,34 +171,49 @@ go run ./cmd/wtree-test-server --port 3002 --name second
 ```
 
 Each response is JSON containing the instance name, request host and path.
-Register routes from separate Git worktrees with the corresponding ports,
-then request their HTTPS URLs to confirm each reaches the intended server.
-Stop each server with Ctrl-C and remove its route with `wtree down`.
+Register routes from separate worktrees with the corresponding ports, then
+request their HTTPS URLs with certificate verification enabled. Stop each
+server with Ctrl-C and remove its route with `wtree remove`.
 
-For local testing, `.certs/` is Git-ignored. If a trusted full chain and key
-are placed there, set `WTREE_CERT_FILE` and `WTREE_KEY_FILE` to their absolute
-paths before calling `wtree`; use the same paths for all routes sharing the
-proxy. Keep the directory and key owner-only, and never commit the files.
-Use the Linux port-443 and SELinux precautions above and below; this server
-does not bypass them.
+For local testing, `.certs/` is Git-ignored. If using a separate certificate
+and key, set `WTREE_CERT_FILE` and `WTREE_KEY_FILE` to their absolute paths
+before calling `wtree`; use the same paths for all routes sharing the relay.
+Keep the directory and keys private and never commit them.
 
 ### Make integration
 
 The repository root Makefile uses the canonical `darianbr/makefiles` wtree
-module. Its simple project targets are:
+module. Its project targets include:
 
 ```sh
-make start                  # download/use wtree, register the route, and start the server
-make start 3001 my-slug     # positional port and slug
-make routes                 # list registered routes
-make stop                   # remove the route
-make stop my-slug           # remove a specific slug
-make wtree machine start    # start/reconcile the Caddy machine or macOS relay
-make wtree machine stop     # stop Caddy; macOS relay stop is unsupported
+make start                       # register the route and start the example server
+make stop                        # remove the example route
+make wtree add 3001 my-slug      # add a route without starting the server
+make wtree remove my-slug        # remove a specific route
+make wtree status                # proxy and route health
+make wtree start                 # start/check the shared proxy
+make wtree stop                  # stop the proxy; retain routes
 ```
 
+This checkout builds its own CLI from source as `.makefiles/tools/wtree-dev`
+for status and scoped lifecycle commands, unless `WTREE_BIN` is overridden.
+The example server also uses `go run`, so this checkout's Make workflow requires
+Go, even though the release binary itself does not.
+
+Until the updated Make module is published, the normal bootstrap URL still
+fetches the old module. For local development with a sibling `makefiles`
+checkout containing the updated module, refresh the cache from that checkout:
+
+```sh
+MAKEFILES_BASE_URL="file://$(cd ../makefiles && pwd)/modules" bash ../makefiles/fetch wtree --force
+```
+
+This replaces cached shared-core and wtree module files, not routes, TLS files,
+or the cached release binary. Repeat it after clearing `.makefiles/` until the
+updated module is published.
+
 The wtree module is maintained in the canonical `darianbr/makefiles`
-repository. Add this to the consumer's Makefile (recipe lines require tabs):
+repository. Add this to a consumer's Makefile (recipe lines require tabs):
 
 ```make
 -include .makefiles/modules/wtree/Makefile
@@ -208,88 +227,41 @@ running `make wtree help`. Add `.makefiles/` to the consumer's Git ignore
 list; it is a generated cache. See the canonical Makefiles documentation for
 fetch and cache management.
 
-`make wtree help`, `install`, `up`, `down`, `status`, and `clean` are scoped
-module operations. For example, `make wtree up WTREE_PORT=3000` registers a
-route and `make wtree down` removes it. `WTREE_SLUG` overrides the branch-based
-name; `WTREE_CONTAINER_ENGINE`, `WTREE_CERT_FILE`, and `WTREE_KEY_FILE` are
-passed through. Scoped `clean` leaves active routes, the proxy and the binary
-alone. The canonical aggregate `make clean`, by contrast, removes the shared
-`.makefiles/` cache. Projects remain responsible for starting and stopping
-their development servers.
+`make wtree help`, `install`, `add`, `remove`, `start`, `stop`, `status`, and
+`clean` are scoped module operations. For example, `make wtree add 3000`
+registers a route and `make wtree remove` removes it. `WTREE_PORT` and
+`WTREE_SLUG` can supply defaults; the slug overrides the branch-based
+name; `WTREE_CERT_FILE` and `WTREE_KEY_FILE` can select TLS files. Scoped
+`clean` leaves active routes, the proxy and the binary alone. The canonical
+aggregate `make clean`, by contrast, removes the shared `.makefiles/` cache.
+Projects remain responsible for starting and stopping their servers.
 
-`WTREE_VERSION` defaults to `0.1.0`, `WTREE_BIN` to
+`WTREE_VERSION` defaults to `0.2.0` in the local canonical module, `WTREE_BIN` to
 `.makefiles/tools/wtree-$(WTREE_VERSION)`, and `WTREE_RELEASE_URL` to the
-matching GitHub release directory. `install`, `up`, `down`, and `status`
+matching GitHub release directory. `install`, `add`, `remove`, `start`, `stop`, and `status`
 lazily download an HTTPS archive and `SHA256SUMS` when the binary is absent;
 the checksum is served by the same host and is not an independent signature.
 An existing non-symlink executable `WTREE_BIN` is reused without download,
-reverification or Go. Help and scoped clean do not install the binary.
-
-The default GitHub release repository is public, but `v0.1.0` is unreleased,
-so its default asset download is not available yet. Use a pre-provisioned
-binary or an accessible HTTPS release mirror via `WTREE_RELEASE_URL` until a
-matching release is published. Module and dispatcher tests are maintained in
-the canonical Makefiles repository, not this checkout.
-
-## SELinux and Podman bind mounts
-
-The config directory, certificate, and private key are bind-mounted read-only.
-By default, wtree does not change their SELinux labels or disable container
-labeling. If Podman reports `permission denied`, check ordinary filesystem
-permissions and SELinux denials and arrange suitable labels manually, or, only
-after reviewing the consequences, opt in with `WTREE_SELINUX_RELABEL=1` when
-running wtree. This adds Podman's shared `:z` relabel option to all three
-read-only bind mounts during candidate validation and container creation. Only
-the exact value `1` enables it; Docker mounts are unchanged.
-
-Podman may recursively relabel the **entire config directory** and relabel the
-certificate and private key, even if validation later fails. These label changes
-persist after the containers are removed, may affect other applications, and
-allow appropriately labeled containers to access the files subject to normal
-permissions. Do not opt in for a broad or shared directory, or for TLS files
-whose labels must remain unchanged; use dedicated copies or arrange labels
-manually instead. Restore labels using your host's SELinux administration
-procedures if necessary. The option does not change an already running or
-stopped container's existing mounts; validation in a running container uses
-those mounts. Podman may relabel the sources again when restarting a container
-created with `:z`, even if the option is no longer set. Therefore, wtree
-requires `WTREE_SELINUX_RELABEL=1` to restart such a container. It also requires
-that opt-in for older Podman containers whose relabel history is unknown;
-alternatively, after stopping its routes, replace the container with one created
-without the relabel option. Validation of a stopped container with the opt-in
-can relabel sources before the restart.
-
-## Rootless Podman integration test
-
-On Linux, cache the pinned image with `podman pull docker.io/library/caddy:2.11.9`,
-then run `WTREE_PODMAN_INTEGRATION=1 go test -count=1 -v -run '^TestPodmanCaddyIntegration$' ./internal/wtree`.
-The test requires rootless Podman and does not pull images itself. It generates
-a temporary self-signed wildcard certificate, uses randomly named containers,
-temporary bind-mounted data, and high loopback ports, and cleans up its own
-containers. It exercises the real adapter with test-only substitutions for the
-fixed container name and data volume, and adds test-only HTTPS and admin ports
-to the rendered configuration. The test opts into shared relabeling only for
-its own disposable config, TLS, and data files; container labeling remains
-enabled. No system trust or production container is used.
+reverification or Go. Help and scoped clean do not install the binary. Use a
+published version, an accessible HTTPS release mirror via `WTREE_RELEASE_URL`,
+or a pre-provisioned binary. Module and dispatcher tests are maintained in the
+canonical Makefiles repository, not this checkout.
 
 ## Release builds
 
-Version `0.1.0` is unreleased: local builds are not published assets. Before
-the shared Make module can download its default version, publish a matching
-`v0.1.0` release and its archives and `SHA256SUMS` at the configured HTTPS
-release URL, which defaults to
-`https://github.com/darianbr/worktree/releases/download/v0.1.0` for that
-version. Alternatively, configure a published version and URL or supply an
-existing non-symlink executable via `WTREE_BIN`. The canonical Make module
-fetch described above also requires its integration branch to be merged and
-published first.
+Publish a matching release and its archives and `SHA256SUMS` at the configured
+HTTPS release URL before relying on the Make module's download. For version
+`0.1.0`, the default URL is
+`https://github.com/darianbr/worktree/releases/download/v0.1.0`. Alternatively,
+configure a published version and URL or supply an existing non-symlink
+executable via `WTREE_BIN`. The Make module itself must also be published in
+its canonical repository.
 
 Pushing a `v*` tag triggers the release workflow. The Linux release builder
 requires GNU tar, gzip, and `sha256sum`. To build and validate assets locally,
 run `bash scripts/build-release.sh v0.1.0`. This does not publish a release.
-The build requires the CLI to expose a string variable `main.version` that
-`wtree version` reports; the release build sets it to the tag without `v` and
-checks the native Linux binary before packaging.
+The build sets `main.version` to the tag without `v` and checks the native
+Linux binary's `wtree version` output before packaging.
 
 For `v0.1.0`, the generated files in `dist/` are:
 
@@ -304,21 +276,3 @@ uses the standard `sha256sum` format and covers all four archives. Run
 `bash scripts/check-release-assets.sh dist 0.1.0` to validate them, or run
 the script without arguments for its offline self-test. No certificates,
 keys, or DNS credentials are included in release archives.
-
-## Runtime requirements
-
-The `wtree` command requires a POSIX-like environment. It is known to work
-in:
-
-- Linux (with systemd)
-- macOS
-
-It is not supported in other environments, such as:
-
-- Windows
-- Unprivileged containers without `CAP_SYS_ADMIN`
-- WSL 1
-
-In particular, WSL 2 is **not** supported due to its use of a real Linux kernel
-with an incompatible configuration. Use a native Linux installation or a VM
-with bridged networking instead.

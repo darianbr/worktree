@@ -1,0 +1,310 @@
+package wtree
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func nativeFixture(t *testing.T) (Paths, *Registry, *RelayManager, string) {
+	t.Helper()
+	// Unix socket path lengths are limited; avoid the long per-test directory.
+	dir, err := os.MkdirTemp(os.Getenv("TMPDIR"), "wtree-native-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	p := Paths{Dir: dir, Cert: filepath.Join(dir, "tls", "fullchain.pem"), Key: filepath.Join(dir, "tls", "privkey.pem"), Registry: filepath.Join(dir, "routes.json")}
+	registry, err := OpenRegistry(p.Registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserve, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := reserve.Addr().String()
+	reserve.Close()
+	var wg sync.WaitGroup
+	launch := func(_ context.Context, ticket string) error {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := runRelayWithTicket(p.Registry, ticket, func(ready func()) error {
+				listener, err := net.Listen("tcp4", address)
+				if err != nil {
+					return err
+				}
+				defer listener.Close()
+				return serveNativeRelayReady(listener, p.Cert, p.Key, p.Registry, ready)
+			}); err != nil {
+				t.Errorf("relay: %v", err)
+			}
+		}()
+		return nil
+	}
+	manager := newNativeRelayManager(p, address, launch, io.Discard)
+	t.Cleanup(func() {
+		if err := manager.Stop(context.Background()); err != nil {
+			t.Errorf("stop: %v", err)
+		}
+		wg.Wait()
+	})
+	return p, registry, manager, address
+}
+
+func TestNativeRelayLifecycleAndHTTPSRoutes(t *testing.T) {
+	p, registry, manager, address := nativeFixture(t)
+	ctx := context.Background()
+	// Concurrent starts must share one instance and provision TLS only once.
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); errs <- manager.Ensure(ctx) }()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ca, err := os.ReadFile(filepath.Join(p.Dir, "tls", "ca.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(ca) {
+		t.Fatal("invalid CA")
+	}
+	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", address)
+	}}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
+	request := func(host string) (int, string) {
+		t.Helper()
+		req, _ := http.NewRequest("GET", "https://"+host+"/hello?x=1", nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	if code, _ := request("unknown.wtree.dev"); code != 404 {
+		t.Fatalf("missing registry: %d", code)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%s %s %s %s", r.Host, r.URL.RequestURI(), r.Header.Get("X-Forwarded-Proto"), r.Header.Get("X-Forwarded-Host"))
+	}))
+	defer upstream.Close()
+	_, portText, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	port, _ := strconv.Atoi(portText)
+	if err := registry.Register(Route{Slug: "alpha", Port: uint16(port), Worktree: "/a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Register(Route{Slug: "beta", Port: uint16(port), Worktree: "/b"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, slug := range []string{"alpha", "beta"} {
+		code, body := request(slug + ".wtree.dev")
+		want := slug + ".wtree.dev /hello?x=1 https " + slug + ".wtree.dev"
+		if code != 200 || body != want {
+			t.Fatalf("%s: %d %q want %q", slug, code, body, want)
+		}
+	}
+	// Direct HTTP tests reject unqualified and malformed Host values rather
+	// than matching a slug outside the wtree.dev domain.
+	for _, host := range []string{"alpha", "alpha.other.dev", "foo.alpha.wtree.dev", "alpha.wtree.dev:bad:port"} {
+		r := httptest.NewRequest("GET", "http://example/", nil)
+		r.Host = host
+		w := httptest.NewRecorder()
+		relayHandler(p.Registry).ServeHTTP(w, r)
+		if w.Code != 404 {
+			t.Fatalf("host %q got %d", host, w.Code)
+		}
+	}
+	if _, err := registry.Remove("alpha"); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := request("alpha.wtree.dev"); code != 404 {
+		t.Fatalf("removed route: %d", code)
+	}
+	if code, _ := request("beta.wtree.dev"); code != 200 {
+		t.Fatalf("remaining route: %d", code)
+	}
+	if err := manager.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Probe(ctx); err == nil {
+		t.Fatal("stopped relay reports ready")
+	}
+	if routes, err := registry.List(ctx); err != nil || len(routes) != 1 {
+		t.Fatalf("stop modified routes: %v %v", routes, err)
+	}
+	if err := manager.Ensure(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := request("beta.wtree.dev"); code != 200 {
+		t.Fatalf("restart: %d", code)
+	}
+}
+
+func TestNativeRelayWebSocketUpgrade(t *testing.T) {
+	p, registry, manager, address := nativeFixture(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.(http.Hijacker)
+		c, b, err := h.Hijack()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		fmt.Fprint(b, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		b.Flush()
+		line, _ := b.ReadString('\n')
+		fmt.Fprint(b, line)
+		b.Flush()
+	}))
+	defer upstream.Close()
+	_, portText, _ := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	port, _ := strconv.Atoi(portText)
+	if err := registry.Register(Route{Slug: "ws", Port: uint16(port), Worktree: "/a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Ensure(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ca, err := os.ReadFile(filepath.Join(p.Dir, "tls", "ca.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(ca)
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: time.Second}, "tcp", address, &tls.Config{RootCAs: roots, ServerName: "ws.wtree.dev", MinVersion: tls.VersionTLS12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+	fmt.Fprint(conn, "GET / HTTP/1.1\r\nHost: ws.wtree.dev\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, nil)
+	if err != nil || resp.StatusCode != 101 {
+		t.Fatalf("upgrade: %v %v", resp, err)
+	}
+	fmt.Fprint(conn, "hello\n")
+	line, err := reader.ReadString('\n')
+	if err != nil || line != "hello\n" {
+		t.Fatalf("echo %q %v", line, err)
+	}
+}
+
+func TestNativeRelayConflictDoesNotTouchListener(t *testing.T) {
+	p, _, _, _ := nativeFixture(t)
+	other, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	called := false
+	manager := newNativeRelayManager(p, other.Addr().String(), func(context.Context, string) error { called = true; return nil }, io.Discard)
+	if err := manager.Ensure(context.Background()); err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Fatalf("conflict: %v", err)
+	}
+	if called {
+		t.Fatal("launched over another listener")
+	}
+}
+
+func TestNativeRelayDetectsCertificateRotation(t *testing.T) {
+	p, _, manager, _ := nativeFixture(t)
+	ctx := context.Background()
+	if err := manager.Ensure(ctx); err != nil {
+		t.Fatal(err)
+	}
+	testCertificate(t, p, []string{"*.wtree.dev"}, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), false)
+	if err := manager.Probe(ctx); err == nil || !strings.Contains(err.Error(), "restart relay") {
+		t.Fatalf("rotation probe: %v", err)
+	}
+	if err := manager.Ensure(ctx); err == nil || !strings.Contains(err.Error(), "wtree stop") {
+		t.Fatalf("rotation ensure: %v", err)
+	}
+	if err := manager.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Ensure(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNativeRelayMalformedRegistryFailsClosed(t *testing.T) {
+	p, _, manager, address := nativeFixture(t)
+	if err := manager.Ensure(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.Registry, []byte("not json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ca, err := os.ReadFile(filepath.Join(p.Dir, "tls", "ca.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(ca)
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: time.Second}, "tcp", address, &tls.Config{RootCAs: roots, ServerName: "alpha.wtree.dev", MinVersion: tls.VersionTLS12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprint(conn, "GET / HTTP/1.1\r\nHost: alpha.wtree.dev\r\nConnection: close\r\n\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("malformed registry: %v %v", resp, err)
+	}
+	resp.Body.Close()
+}
+
+func TestNativeLinuxRouteLifecycleAvoidsEngineAndSysctl(t *testing.T) {
+	d, _, registry := fixture(t)
+	d.Platform = "linux"
+	started, stopped := false, false
+	d.Relay = &RelayManager{
+		Ensure: func(context.Context) error { started = true; return nil },
+		Probe:  func(context.Context) error { return nil },
+		Stop:   func(context.Context) error { stopped = true; return nil },
+	}
+	d.Engine = func(context.Context) (LifecycleEngine, error) { t.Fatal("container engine called"); return nil, nil }
+	d.Sudo = func(...string) error { t.Fatal("sysctl called"); return nil }
+	if code, _, err := invoke(d, "add", "3000", "native"); code != 0 || !started {
+		t.Fatalf("up: %d %s", code, err)
+	}
+	if code, out, err := invoke(d, "status"); code != 0 || !strings.Contains(out, "serving") {
+		t.Fatalf("status: %d %s %s", code, out, err)
+	}
+	if code, _, err := invoke(d, "stop"); code != 0 || !stopped {
+		t.Fatalf("stop: %d %s", code, err)
+	}
+	d.Relay.Probe = func(context.Context) error { return fmt.Errorf("relay down") }
+	if code, _, err := invoke(d, "remove", "native"); code != 0 {
+		t.Fatalf("offline down: %d %s", code, err)
+	}
+	if routes, err := registry.List(context.Background()); err != nil || len(routes) != 0 {
+		t.Fatalf("remaining routes: %v %v", routes, err)
+	}
+}

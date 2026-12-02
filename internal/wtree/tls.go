@@ -149,14 +149,15 @@ func trustHint(p Paths) string {
 	}
 }
 
-// ProvisionTLS ensures a valid *.wtree.dev leaf exists at p.Cert/p.Key. If one
-// already validates it is left untouched and (false, nil) is returned.
-// Otherwise the local CA — reused when present, generated on first use — signs
-// a fresh wildcard leaf. A brand-new CA prints a one-line trust hint exactly
-// once, guarded by a marker file so later leaf regenerations stay silent.
+// ProvisionTLS leaves valid certificates untouched. Invalid explicitly supplied
+// or non-default TLS paths are never generated or overwritten; the caller must
+// repair them. Otherwise a local CA signs a fresh managed wildcard leaf.
+// A newly generated CA prints a trust hint once, guarded by a marker file.
 func ProvisionTLS(p Paths, hint io.Writer) (bool, error) {
 	if err := validateCertificate(p); err == nil {
 		return false, nil
+	} else if p.customTLS || filepath.Clean(p.Cert) != filepath.Clean(filepath.Join(p.Dir, "tls", "fullchain.pem")) || filepath.Clean(p.Key) != filepath.Clean(filepath.Join(p.Dir, "tls", "privkey.pem")) {
+		return false, fmt.Errorf("custom TLS certificate and key must be supplied and valid; refusing to generate or overwrite them: %w", err)
 	}
 	now := time.Now()
 	ca, reused := loadCA(p)

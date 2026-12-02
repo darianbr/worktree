@@ -108,10 +108,12 @@ func LaunchRelay(ctx context.Context, helperPath string, config []string, runner
 	return nil
 }
 
-// RelayManager owns authorization and launch for the macOS HTTPS relay.
+// RelayManager owns the lifecycle of the local HTTPS relay.
 type RelayManager struct {
-	Ensure func(context.Context) error
-	Probe  func(context.Context) error
+	Ensure    func(context.Context) error
+	Probe     func(context.Context) error
+	Stop      func(context.Context) error
+	WithReady func(context.Context, func() error) error
 }
 
 // ProbeRelay verifies the local HTTPS relay without creating a route.
