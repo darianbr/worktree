@@ -105,6 +105,13 @@ func runRelayServer(uid, gid int, certFile, keyFile, registryFile string, ready 
 	return RunRelayHelper(uid, gid, hooks)
 }
 
+func relayGatewayPage(w http.ResponseWriter, status int, title, message string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	fmt.Fprintf(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>%s · wtree gateway</title><style>html{font-family:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#f7f8fa;color:#171a1f}body{margin:0;min-height:100vh;display:grid;place-items:center}main{max-width:560px;padding:48px 24px;text-align:center}h1{font-size:28px;margin:0 0 12px}p{line-height:1.6;color:#5b616a}code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}</style></head><body><main><h1>wtree gateway</h1><h2>%s</h2><p>%s</p></main></body></html>`, title, title, message)
+}
+
 func relayHandler(registryFile string) http.Handler {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		host := strings.ToLower(req.Host)
@@ -112,27 +119,27 @@ func relayHandler(registryFile string) http.Handler {
 			var err error
 			host, _, err = net.SplitHostPort(host)
 			if err != nil {
-				http.NotFound(w, req)
+				relayGatewayPage(w, http.StatusNotFound, "Invalid host", "This hostname is not managed by wtree.")
 				return
 			}
 		}
 		host = strings.TrimSuffix(host, ".")
 		if !strings.HasSuffix(host, ".wtree.dev") {
-			http.NotFound(w, req)
+			relayGatewayPage(w, http.StatusNotFound, "Host not found", "This hostname is not managed by wtree.")
 			return
 		}
 		host = strings.TrimSuffix(host, ".wtree.dev")
 		if slug, err := ResolveSlug(host, ""); err != nil || slug != host {
-			http.NotFound(w, req)
+			relayGatewayPage(w, http.StatusNotFound, "Invalid route", "This wtree hostname is not a valid route.")
 			return
 		}
 		data, err := os.ReadFile(registryFile)
 		if errors.Is(err, os.ErrNotExist) {
-			http.NotFound(w, req)
+			relayGatewayPage(w, http.StatusNotFound, "Route not found", "No route is registered for this hostname.")
 			return
 		}
 		if err != nil {
-			http.Error(w, "route registry unavailable", http.StatusServiceUnavailable)
+			relayGatewayPage(w, http.StatusServiceUnavailable, "Gateway unavailable", "The wtree route registry is unavailable.")
 			return
 		}
 		var file struct {
@@ -140,7 +147,7 @@ func relayHandler(registryFile string) http.Handler {
 			Routes  []Route `json:"routes"`
 		}
 		if err := json.Unmarshal(data, &file); err != nil || file.Version != 1 {
-			http.Error(w, "route registry unavailable", http.StatusServiceUnavailable)
+			relayGatewayPage(w, http.StatusServiceUnavailable, "Gateway unavailable", "The wtree route registry is unavailable.")
 			return
 		}
 		for _, route := range file.Routes {
@@ -150,12 +157,14 @@ func relayHandler(registryFile string) http.Handler {
 					r.SetURL(target)
 					r.Out.Host = r.In.Host
 					r.SetXForwarded()
+				}, ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+					relayGatewayPage(w, http.StatusBadGateway, "Upstream unavailable", "The route is active, but its upstream server is not responding.")
 				}}
 				proxy.ServeHTTP(w, req)
 				return
 			}
 		}
-		http.NotFound(w, req)
+		relayGatewayPage(w, http.StatusNotFound, "Route not found", "No route is registered for this hostname.")
 	})
 	return handler
 }
