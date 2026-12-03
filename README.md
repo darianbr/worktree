@@ -84,20 +84,23 @@ After replacing or rotating TLS files, restart the relay with
 certificate. Do not assume a running relay reloads changed files automatically.
 Stopping the relay does not remove the persisted route registry.
 
-To install a user-provided certificate and key, use the absolute override
-paths rather than copying them over generated files:
+To install a user-provided certificate and key, place the pair in the default
+TLS directory and keep the private key private:
 
 ```sh
-WTREE_CERT_FILE="$HOME/Downloads/domain.cert.pem" \
-WTREE_KEY_FILE="$HOME/Downloads/private.key.pem" \
+mkdir -p "$HOME/.config/wtree/tls"
+cp "$HOME/Downloads/domain.cert.pem" "$HOME/.config/wtree/tls/fullchain.pem"
+cp "$HOME/Downloads/private.key.pem" "$HOME/.config/wtree/tls/privkey.pem"
+chmod 0600 "$HOME/.config/wtree/tls/fullchain.pem" "$HOME/.config/wtree/tls/privkey.pem"
+wtree stop
 wtree start
 ```
 
-Keep the private key private and verify that the leaf certificate includes
-`*.wtree.dev` and `wtree.dev`. The same override paths must be used for
-`start`, `status`, and route commands that check the relay. The certificate
-and key pair must be complete; wtree refuses to generate or overwrite invalid
-custom TLS material.
+Verify that the leaf certificate includes `*.wtree.dev` and `wtree.dev`, and
+that it matches the private key. You can also use absolute custom paths with
+`WTREE_CERT_FILE` and `WTREE_KEY_FILE`, but use the same overrides for every
+command sharing the relay. The certificate and key pair must be complete;
+wtree refuses to generate or overwrite invalid custom TLS material.
 
 ## Route lifecycle
 
