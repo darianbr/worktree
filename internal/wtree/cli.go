@@ -156,7 +156,28 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, deps Depe
 		return 0
 	}
 	var root, branch string
-	if args[0] == "add" || slug == "" {
+	if args[0] == "add" && slug != "" {
+		if deps.Git != nil {
+			if discoveredRoot, _, gitErr := deps.Git.Worktree(ctx); gitErr == nil {
+				root = discoveredRoot
+			}
+		}
+		if root == "" {
+			var err error
+			root, err = os.Getwd()
+			if err != nil {
+				return fail(fmt.Errorf("find current directory: %w", err))
+			}
+			root, err = filepath.Abs(root)
+			if err != nil {
+				return fail(fmt.Errorf("resolve current directory: %w", err))
+			}
+			root, err = filepath.EvalSymlinks(root)
+			if err != nil {
+				return fail(fmt.Errorf("resolve current directory: %w", err))
+			}
+		}
+	} else if args[0] == "add" || slug == "" {
 		if deps.Git == nil {
 			return fail(errors.New("Git is not configured"))
 		}

@@ -186,6 +186,25 @@ func TestRunRejectsLegacyCommands(t *testing.T) {
 	}
 }
 
+func TestExplicitSlugAddDoesNotRequireGit(t *testing.T) {
+	d, _, r := fixture(t)
+	d.Git = testGit{err: errors.New("not a git repository")}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errOut := invoke(d, "add", "3001", "darian"); code != 0 || !strings.Contains(out, "https://darian.wtree.dev") {
+		t.Fatalf("add: %d %q %q", code, out, errOut)
+	}
+	routes, err := r.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(routes) != 1 || routes[0].Slug != "darian" || routes[0].Worktree != cwd {
+		t.Fatalf("route: %#v", routes)
+	}
+}
+
 func TestRunLifecycleAndDuplicate(t *testing.T) {
 	d, e, r := fixture(t)
 	if code, out, err := invoke(d, "add", "3000"); code != 0 || !strings.Contains(out, "https://jira-12345.wtree.dev") {
