@@ -17,6 +17,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/darianbr/worktree/internal/wtree/gateway"
 )
 
 func nativeFixture(t *testing.T) (Paths, *Registry, *RelayManager, string) {
@@ -107,7 +109,7 @@ func TestNativeRelayLifecycleAndHTTPSRoutes(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(b)
 	}
-	if code, body := request("unknown.wtree.dev"); code != 404 || !strings.Contains(body, "wtree gateway") {
+	if code, body := request("unknown.wtree.dev"); code != 404 || !strings.Contains(body, "Route not found") || !strings.Contains(body, "wtree add") {
 		t.Fatalf("missing registry: %d %q", code, body)
 	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -147,7 +149,7 @@ func TestNativeRelayLifecycleAndHTTPSRoutes(t *testing.T) {
 		t.Fatalf("removed route: %d", code)
 	}
 	upstream.Close()
-	if code, body := request("beta.wtree.dev"); code != 502 || !strings.Contains(body, "upstream server is not responding") {
+	if code, body := request("beta.wtree.dev"); code != 502 || !strings.Contains(body, "Upstream unavailable") || !strings.Contains(body, "start the server on port "+portText) {
 		t.Fatalf("remaining downstream upstream: %d %q", code, body)
 	}
 	if err := manager.Stop(ctx); err != nil {
@@ -290,7 +292,34 @@ func TestNativeRelayMalformedRegistryFailsClosed(t *testing.T) {
 	if err != nil || resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("malformed registry: %v %v", resp, err)
 	}
+	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "Gateway unavailable") || !strings.Contains(string(body), "wtree start") {
+		t.Fatalf("malformed registry body: %q", body)
+	}
+}
+
+func TestGatewayTemplateEscapesDynamicValues(t *testing.T) {
+	w := httptest.NewRecorder()
+	err := gateway.Render(w, http.StatusNotFound, gateway.Page{
+		Status:  "404",
+		Title:   "<script>alert(1)</script>",
+		Message: "<img src=x onerror=alert(2)>",
+		Hint:    "<b>wtree add unsafe</b>",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := w.Body.String()
+	if strings.Contains(body, "<script>") || strings.Contains(body, "<img") || strings.Contains(body, "<b>") {
+		t.Fatalf("dynamic values were not HTML escaped: %q", body)
+	}
+	if !strings.Contains(body, "&lt;script&gt;") || !strings.Contains(body, "&lt;img") || !strings.Contains(body, "&lt;b&gt;") {
+		t.Fatalf("escaped dynamic values missing: %q", body)
+	}
 }
 
 func TestNativeLinuxRouteLifecycleAvoidsEngineAndSysctl(t *testing.T) {
