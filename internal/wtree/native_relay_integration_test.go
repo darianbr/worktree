@@ -68,6 +68,38 @@ func nativeFixture(t *testing.T) (Paths, *Registry, *RelayManager, string) {
 	return p, registry, manager, address
 }
 
+func TestRelayRegistryMissingVsNoMatch(t *testing.T) {
+	registryFile := filepath.Join(t.TempDir(), "routes.json")
+
+	request := func() *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest("GET", "http://missing.wtree.dev/hello", nil)
+		r.Host = "missing.wtree.dev"
+		w := httptest.NewRecorder()
+		relayHandler(registryFile).ServeHTTP(w, r)
+		return w
+	}
+
+	missing := request()
+	if missing.Code != http.StatusServiceUnavailable {
+		t.Fatalf("missing registry: got %d %q, want 503", missing.Code, missing.Body.String())
+	}
+	if !strings.Contains(missing.Body.String(), "Gateway unavailable") || !strings.Contains(missing.Body.String(), "wtree start") {
+		t.Fatalf("missing registry body: %q", missing.Body.String())
+	}
+
+	if err := os.WriteFile(registryFile, []byte(`{"version":1,"routes":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	noMatch := request()
+	if noMatch.Code != http.StatusNotFound {
+		t.Fatalf("valid registry with no match: got %d %q, want 404", noMatch.Code, noMatch.Body.String())
+	}
+	if !strings.Contains(noMatch.Body.String(), "Route not found") || !strings.Contains(noMatch.Body.String(), "wtree add") {
+		t.Fatalf("no-match body: %q", noMatch.Body.String())
+	}
+}
+
 func TestNativeRelayLifecycleAndHTTPSRoutes(t *testing.T) {
 	p, registry, manager, address := nativeFixture(t)
 	ctx := context.Background()
@@ -109,7 +141,7 @@ func TestNativeRelayLifecycleAndHTTPSRoutes(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(b)
 	}
-	if code, body := request("unknown.wtree.dev"); code != 404 || !strings.Contains(body, "Route not found") || !strings.Contains(body, "wtree add") {
+	if code, body := request("unknown.wtree.dev"); code != 503 || !strings.Contains(body, "Gateway unavailable") || !strings.Contains(body, "wtree start") {
 		t.Fatalf("missing registry: %d %q", code, body)
 	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

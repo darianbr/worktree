@@ -129,10 +129,6 @@ func relayHandler(registryFile string) http.Handler {
 			return
 		}
 		data, err := os.ReadFile(registryFile)
-		if errors.Is(err, os.ErrNotExist) {
-			_ = gateway.Render(w, http.StatusNotFound, gateway.Page{Status: "404", Title: "Route not found", Message: "No route is registered for this hostname.", Hint: "wtree add " + host})
-			return
-		}
 		if err != nil {
 			_ = gateway.Render(w, http.StatusServiceUnavailable, gateway.Page{Status: "503", Title: "Gateway unavailable", Message: "The wtree route registry is unavailable.", Hint: "wtree start"})
 			return
