@@ -6,9 +6,10 @@ server on the same host. The intended DNS record for `*.wtree.dev` resolves to
 `127.0.0.1`; configure equivalent local resolution if needed. Windows is not
 supported in v1.
 
-Existing release binaries may still use the older Linux Caddy/container
-implementation. Build this checkout or use a release containing the native
-relay changes before relying on these instructions.
+The current native relay works on Linux and macOS and does not use Caddy,
+Docker, Podman, or a container. Existing binaries from older releases may use
+the previous Caddy/container implementation; use a release containing the
+native relay before relying on these instructions.
 
 ## Requirements and relay
 
@@ -33,14 +34,13 @@ persisted routes available again.
 
 ### Validation status
 
-A historical macOS smoke test on 2026-11-30 exercised the earlier native relay:
-it checked a loopback-only listener, a successful TLS-verified request, route
-removal, and refusal on the Mac's LAN address. It did not test a connection
-from a second LAN device. This is not validation of the new cross-platform
-refactor. Automated integration tests exercise the new relay on high loopback
-ports with TLS, multiple routes and WebSocket upgrades. A privileged port-443
-smoke test on Linux verified two TLS routes, unknown-host 404s, the relay's
-unprivileged identity, and shutdown. Port-443 testing on macOS remains outstanding.
+A macOS smoke test on 2026-12-03 exercised the native relay on loopback port
+443 with a real matching leaf/key pair, route registration, upstream requests,
+TLS serving, relay stop, route removal, and cleanup. It did not test a second
+LAN device or macOS migration. Automated integration tests also exercise the
+relay on high loopback ports with TLS, multiple routes, WebSocket upgrades, and
+custom gateway pages. A Linux port-443 smoke test additionally verified TLS
+routes, unknown-host handling, the relay identity, and shutdown.
 
 ## Local TLS
 
@@ -84,6 +84,21 @@ After replacing or rotating TLS files, restart the relay with
 certificate. Do not assume a running relay reloads changed files automatically.
 Stopping the relay does not remove the persisted route registry.
 
+To install a user-provided certificate and key, use the absolute override
+paths rather than copying them over generated files:
+
+```sh
+WTREE_CERT_FILE="$HOME/Downloads/domain.cert.pem" \
+WTREE_KEY_FILE="$HOME/Downloads/private.key.pem" \
+wtree start
+```
+
+Keep the private key private and verify that the leaf certificate includes
+`*.wtree.dev` and `wtree.dev`. The same override paths must be used for
+`start`, `status`, and route commands that check the relay. The certificate
+and key pair must be complete; wtree refuses to generate or overwrite invalid
+custom TLS material.
+
 ## Route lifecycle
 
 Start the development server separately and bind it to `127.0.0.1`; wtree
@@ -100,18 +115,24 @@ wtree remove
 the upstream is listening. A ticket in the branch name takes precedence, so
 `feat/JIRA-12345-this-is-a-new-feature` becomes `jira-12345`. Otherwise the
 branch is normalized and truncated to a DNS label. Use `wtree add 3000 my-branch` to
-override it, including on detached HEAD. Explicit slugs are lowercased and must
+override it, including on detached HEAD or outside Git. Explicit slugs are lowercased and must
 be valid DNS labels of at most 63 characters. Each active slug is unique, even
 for repeated `add` calls from the same worktree; run `remove` first or choose
 another slug.
 
+Git discovery is optional when an explicit slug is supplied. If the command is
+run outside a Git worktree, the route still uses the current directory as its
+worktree path. Slugless `add` and `remove` require Git to derive a branch name or
+find routes belonging to the current worktree.
+
 `status` does not change routes or start the proxy: it reports the proxy first,
 then each registered route and its upstream TCP health. It may create the
-configuration directory and registry lock file if absent. It returns nonzero if routes exist but the proxy
-or any upstream is unavailable. An empty registry returns zero even if the
-proxy is down.
+configuration directory and registry lock file if absent. It returns nonzero
+if routes exist but the proxy or any upstream is unavailable. An empty registry
+returns zero even if the proxy is down.
 
-`remove` removes the current worktree's route; if it owns several routes, use
+`remove` with a slug removes that route directly and does not require Git.
+Without a slug, `remove` removes the current worktree's route; if it owns several routes, use
 `wtree remove my-branch`. An absent route is safe to remove again, and route
 cleanup works while the relay is stopped. If the server exits separately, the
 route remains until `remove` and requests can fail with an upstream error.
@@ -120,11 +141,81 @@ Removing the last route does not stop the relay. There is no wtree
 authentication or browser-origin filtering; applications remain responsible for
 their own protections.
 
+### Gateway pages
+
+The relay uses small HTML gateway pages instead of raw HTTP error text:
+
+- `404` for unknown, malformed, removed, or unregistered routes
+- `502` for an active route whose upstream server is not responding
+- `503` for an unavailable or unreadable route registry
+
+A 502 page reports the route's upstream port and tells the user to start the
+server on that port. A 503 page suggests `wtree status` for diagnosis. A page
+does not expose registry paths, private keys, or internal error text.
+
+## Troubleshooting
+
+**Browser reports `ERR_TUNNEL_CONNECTION_FAILED` while curl works:**
+VPNs and browser/VPN tunnels can reroute `*.wtree.dev` away from loopback.
+Temporarily disable the tunnel, exclude `darian.wtree.dev` or `*.wtree.dev`
+through your VPN split-tunnel settings, or verify that macOS DNS reaches loopback:
+
+```sh
+dscacheutil -q host -a name darian.wtree.dev
+```
+
+Then verify the relay directly:
+
+```sh
+curl --resolve darian.wtree.dev:443:127.0.0.1 https://darian.wtree.dev/
+```
+
+**The browser loads a directory listing:**
+The relay is working and forwarding to the configured upstream. Check that the
+upstream server is serving the application you expect on the route's port.
+This is an upstream page, not a wtree gateway page.
+
+**An upstream returns 502:**
+Start the development server on the port shown by `wtree status`. The route
+remains registered while the upstream is stopped.
+
+**Port 443 is unavailable:**
+Confirm the listener before changing anything:
+
+```sh
+lsof -nP -iTCP:443 -sTCP:LISTEN
+wtree stop
+```
+
+Do not stop an unrelated listener. If wtree reports that port 443 is occupied,
+resolve the owner first.
+
+**No-cgo Darwin binaries fail migration safety checks:**
+A Darwin binary built without cgo cannot assess descriptor-bound ACLs and
+`migrate-config` fails closed. Normal status/start/stop commands are still
+usable. Published release archives in this checkout are cross-built with
+`CGO_ENABLED=0`; use a cgo-capable macOS build and verify ACL behavior on the real
+destination filesystem before attempting migration.
+
+**Certificate looks invalid or was regenerated unexpectedly:**
+Stop the relay, back up `~/.config/wtree/tls`, and inspect `ca.pem`,
+`ca.key`, `fullchain.pem`, and `privkey.pem`. Explicit `WTREE_CERT_FILE` and
+`WTREE_KEY_FILE` files are never generated or overwritten by wtree. Restart
+with `wtree stop && wtree start` after replacing or repairing files.
+
+**A route is outside Git:**
+Use an explicit slug with `wtree add <port> <slug>`. Slugless `add` derives a
+Git branch slug. `wtree remove <slug>` removes an explicit slug without Git;
+`wtree remove` without a slug needs Git to locate routes belonging to the
+current worktree.
+
 ## Migrating an existing macOS configuration
 
-The migration command in this checkout is not yet available on macOS: ACL
-safety checks and macOS runtime verification are still outstanding. Do not
-attempt the procedure below until a migration-capable version is available.
+macOS migration is available only with the safety checks needed for that
+platform; no-cgo builds fail closed. Real macOS ACL and filesystem verification
+are still required before using migration as a supported operator procedure.
+Do not attempt migration against the user's real configuration until the
+remaining safety/runtime checks listed in the migration handoff are complete.
 
 Migration is explicit and does not start the proxy; wtree does not merge
 configurations or replace an existing destination, even an empty directory. First stop the old
@@ -255,17 +346,16 @@ for status and scoped lifecycle commands, unless `WTREE_BIN` is overridden.
 The example server also uses `go run`, so this checkout's Make workflow requires
 Go, even though the release binary itself does not.
 
-Until the updated Make module is published, the normal bootstrap URL still
-fetches the old module. For local development with a sibling `makefiles`
-checkout containing the updated module, refresh the cache from that checkout:
+For local development with a sibling `makefiles` checkout containing a newer
+module, refresh the cache from that checkout:
 
 ```sh
 MAKEFILES_BASE_URL="file://$(cd ../makefiles && pwd)/modules" bash ../makefiles/fetch wtree --force
 ```
 
 This replaces cached shared-core and wtree module files, not routes, TLS files,
-or the cached release binary. Repeat it after clearing `.makefiles/` until the
-updated module is published.
+or the cached release binary. Repeat it after clearing `.makefiles/` when testing
+module changes locally.
 
 The wtree module is maintained in the canonical `darianbr/makefiles`
 repository. Add this to a consumer's Makefile (recipe lines require tabs):
@@ -291,43 +381,46 @@ name; `WTREE_CERT_FILE` and `WTREE_KEY_FILE` can select TLS files. Scoped
 aggregate `make clean`, by contrast, removes the shared `.makefiles/` cache.
 Projects remain responsible for starting and stopping their servers.
 
-`WTREE_VERSION` defaults to `0.2.0` in the local canonical module, `WTREE_BIN` to
-`.makefiles/tools/wtree-$(WTREE_VERSION)`, and `WTREE_RELEASE_URL` to the
-matching GitHub release directory. `install`, `add`, `remove`, `start`, `stop`, and `status`
-lazily download an HTTPS archive and `SHA256SUMS` when the binary is absent;
-the checksum is served by the same host and is not an independent signature.
-An existing non-symlink executable `WTREE_BIN` is reused without download,
-reverification or Go. Help and scoped clean do not install the binary. Use a
-published version, an accessible HTTPS release mirror via `WTREE_RELEASE_URL`,
-or a pre-provisioned binary. Module and dispatcher tests are maintained in the
-canonical Makefiles repository, not this checkout.
+The canonical Makefiles module follows the latest published wtree release; it
+does not expose a `WTREE_VERSION` pin. `WTREE_BIN` defaults to
+`.makefiles/tools/wtree`, and `WTREE_LATEST_URL` resolves the latest release tag.
+`install`, `add`, `remove`, `start`, `stop`, and `status` lazily download an
+HTTPS archive and `SHA256SUMS` when the binary is absent or the latest tag
+changes; the checksum is served by the same release host and is not an
+independent signature. An existing non-symlink executable `WTREE_BIN` is reused
+without download or re-verification. Help and scoped clean do not install the
+binary. Use an accessible HTTPS release mirror via `WTREE_LATEST_URL` and
+`WTREE_RELEASE_URL`, or supply a pre-provisioned binary with `WTREE_BIN`.
+Module and dispatcher tests are maintained in the canonical Makefiles
+repository, not this checkout.
 
 ## Release builds
 
 Publish a matching release and its archives and `SHA256SUMS` at the configured
-HTTPS release URL before relying on the Make module's download. For version
-`0.1.0`, the default URL is
-`https://github.com/darianbr/worktree/releases/download/v0.1.0`. Alternatively,
-configure a published version and URL or supply an existing non-symlink
-executable via `WTREE_BIN`. The Make module itself must also be published in
-its canonical repository.
+HTTPS release URL before relying on Makefiles latest-release download. The Make
+module reads the latest GitHub release tag and downloads
+`wtree_<version>_<os>_<arch>.tar.gz` plus `SHA256SUMS` from it. Supply an
+existing non-symlink executable via `WTREE_BIN` when a release is not yet
+appropriate. The Make module itself must also be published in its canonical
+repository.
 
 Pushing a `v*` tag triggers the release workflow. The Linux release builder
-requires GNU tar, gzip, and `sha256sum`. To build and validate assets locally,
-run `bash scripts/build-release.sh v0.1.0`. This does not publish a release.
+requires GNU tar, gzip, and `sha256sum`. To build and validate assets locally, run
+`bash scripts/build-release.sh v<release-tag>`, for example
+`bash scripts/build-release.sh v0.4.5`. This does not publish a release.
 The build sets `main.version` to the tag without `v` and checks the native
 Linux binary's `wtree version` output before packaging.
 
-For `v0.1.0`, the generated files in `dist/` are:
+For a tag such as `v0.4.5`, the generated files in `dist/` are:
 
-- `wtree_0.1.0_darwin_amd64.tar.gz`
-- `wtree_0.1.0_darwin_arm64.tar.gz`
-- `wtree_0.1.0_linux_amd64.tar.gz`
-- `wtree_0.1.0_linux_arm64.tar.gz`
+- `wtree_0.4.5_darwin_amd64.tar.gz`
+- `wtree_0.4.5_darwin_arm64.tar.gz`
+- `wtree_0.4.5_linux_amd64.tar.gz`
+- `wtree_0.4.5_linux_arm64.tar.gz`
 - `SHA256SUMS`
 
 Each archive contains only the `wtree` executable. The checksum manifest
 uses the standard `sha256sum` format and covers all four archives. Run
-`bash scripts/check-release-assets.sh dist 0.1.0` to validate them, or run
+`bash scripts/check-release-assets.sh dist 0.4.5` to validate them, or run
 the script without arguments for its offline self-test. No certificates,
 keys, or DNS credentials are included in release archives.

@@ -21,8 +21,8 @@
 ## Review Focus
 
 - Missing route: 404 HTML named `404.html`, with a route-registration hint if a slug is known.
-- Stopped upstream: 502 HTML, with a hint to start the upstream or run `wtree start` only when it applies.
-- Registry unavailable or malformed: 503 HTML, with no technical exception text.
+- Stopped upstream: 502 HTML, with a hint to start the upstream server on the displayed port.
+- Registry unavailable or malformed: 503 HTML, with `wtree status` guidance and no technical exception text.
 - Host/port escaping: dynamic host and hint values must be HTML-escaped.
 - Browser/runtime behavior: CSS is embedded, and `Cache-Control: no-store` remains set.
 
@@ -57,7 +57,7 @@
 Add tests to `native_relay_integration_test.go` that assert:
 - unknown routes return 404 and contain `Route not found` plus `wtree add` guidance;
 - stopped upstreams return 502 and contain `Upstream unavailable` plus the route's upstream port in a hint such as `start the server on port 3001`;
-- registry read or JSON failures return 503 and contain `Gateway unavailable` plus `wtree start`.
+- registry read or JSON failures return 503 and contain `Gateway unavailable` plus `wtree status`.
 - dynamic values are HTML-escaped rather than interpreted.
 
 - [ ] **Step 2: Run the integration test and verify it fails**
@@ -86,7 +86,7 @@ Modify `relayHelper.go` to call `gateway.Render` instead of `relayGatewayPage`, 
 Map branches to pages:
 - invalid/non-wtree host and missing route: 404
 - stopped upstream: 502 with the route port hint
-- missing/corrupt/unreadable registry: 503 with `wtree start` hint
+- missing/corrupt/unreadable registry: 503 with `wtree status` hint
 
 - [ ] **Step 5: Run focused integration test**
 
