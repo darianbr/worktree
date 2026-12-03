@@ -107,8 +107,8 @@ func TestNativeRelayLifecycleAndHTTPSRoutes(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(b)
 	}
-	if code, _ := request("unknown.wtree.dev"); code != 404 {
-		t.Fatalf("missing registry: %d", code)
+	if code, body := request("unknown.wtree.dev"); code != 404 || !strings.Contains(body, "wtree gateway") {
+		t.Fatalf("missing registry: %d %q", code, body)
 	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "%s %s %s %s", r.Host, r.URL.RequestURI(), r.Header.Get("X-Forwarded-Proto"), r.Header.Get("X-Forwarded-Host"))
@@ -146,8 +146,9 @@ func TestNativeRelayLifecycleAndHTTPSRoutes(t *testing.T) {
 	if code, _ := request("alpha.wtree.dev"); code != 404 {
 		t.Fatalf("removed route: %d", code)
 	}
-	if code, _ := request("beta.wtree.dev"); code != 200 {
-		t.Fatalf("remaining route: %d", code)
+	upstream.Close()
+	if code, body := request("beta.wtree.dev"); code != 502 || !strings.Contains(body, "upstream server is not responding") {
+		t.Fatalf("remaining downstream upstream: %d %q", code, body)
 	}
 	if err := manager.Stop(ctx); err != nil {
 		t.Fatal(err)
@@ -158,11 +159,23 @@ func TestNativeRelayLifecycleAndHTTPSRoutes(t *testing.T) {
 	if routes, err := registry.List(ctx); err != nil || len(routes) != 1 {
 		t.Fatalf("stop modified routes: %v %v", routes, err)
 	}
+	restartedUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "beta restarted")
+	}))
+	defer restartedUpstream.Close()
+	_, restartedPortText, _ := net.SplitHostPort(strings.TrimPrefix(restartedUpstream.URL, "http://"))
+	restartedPort, _ := strconv.Atoi(restartedPortText)
+	if _, err := registry.Remove("beta"); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Register(Route{Slug: "beta", Port: uint16(restartedPort), Worktree: "/b"}); err != nil {
+		t.Fatal(err)
+	}
 	if err := manager.Ensure(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if code, _ := request("beta.wtree.dev"); code != 200 {
-		t.Fatalf("restart: %d", code)
+	if code, body := request("beta.wtree.dev"); code != 200 || body != "beta restarted" {
+		t.Fatalf("restart: %d %q", code, body)
 	}
 }
 
