@@ -30,6 +30,7 @@ const migrationMarker = ".migration-snapshot.json"
 type migrationOptions struct {
 	goos, home, xdg, override, cert, key string
 	probe                                func() error
+	requireMigrationACL                  bool
 }
 type migrationEntry struct {
 	Path      string `json:"path"`
@@ -366,6 +367,7 @@ func migrateConfig(ctx context.Context, o migrationOptions) error {
 	if o.goos != "darwin" {
 		return errors.New("migrate-config is only available on macOS")
 	}
+	o.requireMigrationACL = true
 	lockCtx, cancel := context.WithTimeout(ctx, LockTimeout())
 	defer cancel()
 	release, err := acquireConfigMigrationLock(lockCtx, o)
