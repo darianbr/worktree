@@ -84,7 +84,7 @@ func TestRelayRegistryMissingVsNoMatch(t *testing.T) {
 	if missing.Code != http.StatusServiceUnavailable {
 		t.Fatalf("missing registry: got %d %q, want 503", missing.Code, missing.Body.String())
 	}
-	if !strings.Contains(missing.Body.String(), "Gateway unavailable") || !strings.Contains(missing.Body.String(), "wtree start") {
+	if !strings.Contains(missing.Body.String(), "Gateway unavailable") || !strings.Contains(missing.Body.String(), `<code class="hint">Run wtree status to inspect the route registry.</code>`) {
 		t.Fatalf("missing registry body: %q", missing.Body.String())
 	}
 
@@ -95,7 +95,7 @@ func TestRelayRegistryMissingVsNoMatch(t *testing.T) {
 	if noMatch.Code != http.StatusNotFound {
 		t.Fatalf("valid registry with no match: got %d %q, want 404", noMatch.Code, noMatch.Body.String())
 	}
-	if !strings.Contains(noMatch.Body.String(), "Route not found") || !strings.Contains(noMatch.Body.String(), "wtree add") {
+	if !strings.Contains(noMatch.Body.String(), "Route not found") || !strings.Contains(noMatch.Body.String(), `<code class="hint">wtree add &lt;port&gt; missing</code>`) {
 		t.Fatalf("no-match body: %q", noMatch.Body.String())
 	}
 }
@@ -141,7 +141,7 @@ func TestNativeRelayLifecycleAndHTTPSRoutes(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(b)
 	}
-	if code, body := request("unknown.wtree.dev"); code != 503 || !strings.Contains(body, "Gateway unavailable") || !strings.Contains(body, "wtree start") {
+	if code, body := request("unknown.wtree.dev"); code != 503 || !strings.Contains(body, "Gateway unavailable") || !strings.Contains(body, `<code class="hint">Run wtree status to inspect the route registry.</code>`) {
 		t.Fatalf("missing registry: %d %q", code, body)
 	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -172,6 +172,9 @@ func TestNativeRelayLifecycleAndHTTPSRoutes(t *testing.T) {
 		relayHandler(p.Registry).ServeHTTP(w, r)
 		if w.Code != 404 {
 			t.Fatalf("host %q got %d", host, w.Code)
+		}
+		if !strings.Contains(w.Body.String(), `<code class="hint">wtree add &lt;port&gt; &lt;slug&gt;</code>`) {
+			t.Fatalf("host %q hint: %q", host, w.Body.String())
 		}
 	}
 	if _, err := registry.Remove("alpha"); err != nil {
@@ -329,7 +332,7 @@ func TestNativeRelayMalformedRegistryFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(body), "Gateway unavailable") || !strings.Contains(string(body), "wtree start") {
+	if !strings.Contains(string(body), "Gateway unavailable") || !strings.Contains(string(body), `<code class="hint">Run wtree status to inspect the route registry.</code>`) {
 		t.Fatalf("malformed registry body: %q", body)
 	}
 }

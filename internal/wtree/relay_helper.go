@@ -114,23 +114,23 @@ func relayHandler(registryFile string) http.Handler {
 			var err error
 			host, _, err = net.SplitHostPort(host)
 			if err != nil {
-				_ = gateway.Render(w, http.StatusNotFound, gateway.Page{Status: "404", Title: "Route not found", Message: "This hostname is not managed by wtree.", Hint: "wtree add"})
+				_ = gateway.Render(w, http.StatusNotFound, gateway.Page{Status: "404", Title: "Route not found", Message: "This hostname is not managed by wtree.", Hint: gateway.AddRouteHint("")})
 				return
 			}
 		}
 		host = strings.TrimSuffix(host, ".")
 		if !strings.HasSuffix(host, ".wtree.dev") {
-			_ = gateway.Render(w, http.StatusNotFound, gateway.Page{Status: "404", Title: "Route not found", Message: "This hostname is not managed by wtree.", Hint: "wtree add"})
+			_ = gateway.Render(w, http.StatusNotFound, gateway.Page{Status: "404", Title: "Route not found", Message: "This hostname is not managed by wtree.", Hint: gateway.AddRouteHint("")})
 			return
 		}
 		host = strings.TrimSuffix(host, ".wtree.dev")
 		if slug, err := ResolveSlug(host, ""); err != nil || slug != host {
-			_ = gateway.Render(w, http.StatusNotFound, gateway.Page{Status: "404", Title: "Route not found", Message: "This wtree hostname is not a valid route.", Hint: "wtree add"})
+			_ = gateway.Render(w, http.StatusNotFound, gateway.Page{Status: "404", Title: "Route not found", Message: "This wtree hostname is not a valid route.", Hint: gateway.AddRouteHint("")})
 			return
 		}
 		data, err := os.ReadFile(registryFile)
 		if err != nil {
-			_ = gateway.Render(w, http.StatusServiceUnavailable, gateway.Page{Status: "503", Title: "Gateway unavailable", Message: "The wtree route registry is unavailable.", Hint: "wtree start"})
+			_ = gateway.Render(w, http.StatusServiceUnavailable, gateway.Page{Status: "503", Title: "Gateway unavailable", Message: "The wtree route registry is unavailable.", Hint: gateway.RegistryDiagnosticHint})
 			return
 		}
 		var file struct {
@@ -138,7 +138,7 @@ func relayHandler(registryFile string) http.Handler {
 			Routes  []Route `json:"routes"`
 		}
 		if err := json.Unmarshal(data, &file); err != nil || file.Version != 1 {
-			_ = gateway.Render(w, http.StatusServiceUnavailable, gateway.Page{Status: "503", Title: "Gateway unavailable", Message: "The wtree route registry is unavailable.", Hint: "wtree start"})
+			_ = gateway.Render(w, http.StatusServiceUnavailable, gateway.Page{Status: "503", Title: "Gateway unavailable", Message: "The wtree route registry is unavailable.", Hint: gateway.RegistryDiagnosticHint})
 			return
 		}
 		for _, route := range file.Routes {
@@ -155,7 +155,7 @@ func relayHandler(registryFile string) http.Handler {
 				return
 			}
 		}
-		_ = gateway.Render(w, http.StatusNotFound, gateway.Page{Status: "404", Title: "Route not found", Message: "No route is registered for this hostname.", Hint: "wtree add " + host})
+		_ = gateway.Render(w, http.StatusNotFound, gateway.Page{Status: "404", Title: "Route not found", Message: "No route is registered for this hostname.", Hint: gateway.AddRouteHint(host)})
 	})
 	return handler
 }

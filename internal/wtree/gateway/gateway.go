@@ -14,6 +14,15 @@ type Page struct {
 	Hint    string
 }
 
+const RegistryDiagnosticHint = "Run wtree status to inspect the route registry."
+
+func AddRouteHint(slug string) string {
+	if slug == "" {
+		return "wtree add <port> <slug>"
+	}
+	return "wtree add <port> " + slug
+}
+
 //go:embed 404.html 502.html 503.html styles.css
 var assets embed.FS
 
