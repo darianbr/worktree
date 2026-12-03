@@ -12,6 +12,16 @@ import (
 	"time"
 )
 
+func TestMigrationBootstrapDoesNotRequireMigrationACL(t *testing.T) {
+	home := t.TempDir()
+	o := migrationOptions{goos: "darwin", home: home, requireMigrationACL: false}
+	release, err := acquireConfigMigrationLock(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+}
+
 func TestMigrationLockCoordinatesBootstrap(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
